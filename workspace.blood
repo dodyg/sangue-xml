@@ -1,4 +1,5 @@
 /// The pure XML library at the root, plus the CLI and runnable examples.
+/// Agent skill: .agents/skills/sangue-xml/SKILL.md
 Workspace {
     members: [".", "cli", "examples"]
 }

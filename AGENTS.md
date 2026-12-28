@@ -4,12 +4,13 @@ This file is the short instruction for coding agents that want to use `sangue-xm
 
 ## What you are working with
 
-- **Library package:** `sangue_xml` at the repository root, namespace `sangue.xml`.
+- **Library package:** `sangue_xml` v0.1.0 at the repository root, namespace `sangue.xml`.
 - **Pure Blood / dependency-free:** no FFI, no external packages, library `caps: []`.
-- **CLI member:** `cli/` (`sangue_xml.cli`, entry `sangue.xml.cli.main`), with Fs/Env/Stdio capabilities.
-- **Example member:** `examples/` (`sangue_xml.examples`, entry `sangue.xml.examples.main`).
+- **CLI member:** `cli/` (`sangue_xml.cli`, entry `sangue.xml.cli.main`), with Fs/Env/Stdio capabilities and Windows VERSIONINFO metadata.
+- **Example member:** `examples/` (`sangue_xml.examples`, entry `sangue.xml.examples.main`), with `.Stdio` only.
 - **Workspace:** `workspace.blood` includes `.`, `cli`, and `examples`.
-- **Plan and design:** `docs/xml-parser-plan.md` records the research and decisions; `docs/design.md` holds implementation notes and benchmark results.
+- **Agent skill:** `.agents/skills/sangue-xml/SKILL.md` plus `references/api.md` is the packaged Agent Skill for other agents; copy its folder to `$HOME\.agents\skills\` to make it available in other projects.
+- **Plan and design:** `docs/xml-parser-plan.md` records the research and decisions; `docs/design.md` holds implementation notes, W3C conformance results, and benchmark numbers.
 
 The library is a **non-validating XML 1.0 (Fifth Edition) + Namespaces 1.0 processor**. It checks well-formedness and processes the internal DTD subset as §5.1 requires (internal entities, default attributes, attribute-value normalization), while never fetching external resources.
 

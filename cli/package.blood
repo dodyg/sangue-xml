@@ -1,4 +1,8 @@
-/// The command-line front end for sangue-xml: check, format, events, and bench.
+/// The command-line front end for sangue-xml: check, format, and bench.
+///
+/// Entry: sangue.xml.cli.main. The CLI has no dependency on any external
+/// package; capabilities are limited to Fs, Env, and Stdio for reading input
+/// and writing output.
 Package {
     name: "sangue_xml.cli"
     version: "0.1.0"
@@ -7,4 +11,10 @@ Package {
     deps: [Dep { name: "sangue_xml" }]
     caps: [.Fs, .Env, .Stdio]
     test_caps: [.Fs, .Env, .Stdio]
+    windows: Windows {
+        product: "sangue-xml"
+        description: "XML 1.0 + Namespaces 1.0 parser, checker, formatter, and benchmark CLI"
+        company: "Dody Gunawinata"
+        copyright: "Copyright (c) 2026 Dody Gunawinata"
+    }
 }
