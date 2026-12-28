@@ -175,7 +175,7 @@ Exit codes: `0` success, `1` invalid input or I/O failure, `2` usage error.
 
 ## Conformance and tests
 
-- **W3C XML Conformance Test Suite** (`xmlts20130923`): run it with `scripts/run-w3c-suite.ps1` after downloading the suite outside the repo (see [AGENTS.md](AGENTS.md) and [docs/design.md](docs/design.md) for the current pass counts and the out-of-scope encoding skips).
+- **W3C XML Conformance Test Suite** (`xmlts20130923`): the gated run has 0 failures — 1,397 passed, 591 skipped by catalog metadata (XML 1.1, pre-fifth-edition tests, namespace-unaware tests), and 49 allowed outcomes for tests that need unread external entities. Run it with `scripts/run-w3c-suite.ps1` after downloading the suite outside the repo; details are in [docs/design.md](docs/design.md).
 - **Blood unit tests:** `blood test` runs the decode, parser, namespace, DTD, entity, limit, and writer tests.
 - **Full verification:** `pwsh -File scripts/verify.ps1`.
 
