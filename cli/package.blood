@@ -1,0 +1,10 @@
+/// The command-line front end for sangue-xml: check, format, events, and bench.
+Package {
+    name: "sangue_xml.cli"
+    version: "0.1.0"
+    src: "."
+    entry: "sangue.xml.cli.main"
+    deps: [Dep { name: "sangue_xml" }]
+    caps: [.Fs, .Env, .Stdio]
+    test_caps: [.Fs, .Env, .Stdio]
+}

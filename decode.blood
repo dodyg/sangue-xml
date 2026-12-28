@@ -1,0 +1,358 @@
+/// Character encoding detection (XML 1.0 Appendix F), decoding to UTF-8,
+/// XML 1.0 `Char` validation, and line-ending normalization (§2.11).
+namespace sangue.xml
+
+priv const ENC_UTF8: u8 = 1u8
+priv const ENC_ASCII: u8 = 2u8
+priv const ENC_LATIN1: u8 = 3u8
+priv const ENC_UTF16: u8 = 4u8
+priv const ENC_UTF16LE: u8 = 5u8
+priv const ENC_UTF16BE: u8 = 6u8
+
+/// The normalized document text plus the encoding that produced it.
+priv struct Normalized {
+    text: str
+    encoding: u8
+    line_starts: Vec<u64>
+}
+
+/// Whether `cp` is an XML 1.0 `Char` (production [2]).
+@inline(always)
+priv fn is_xml_char(cp: u32) -> bool {
+    cp == 0x9u32 || cp == 0xAu32 || cp == 0xDu32
+        || (cp >= 0x20u32 && cp <= 0xD7FFu32)
+        || (cp >= 0xE000u32 && cp <= 0xFFFDu32)
+        || (cp >= 0x10000u32 && cp <= 0x10FFFFu32)
+}
+
+@inline(always)
+priv fn is_ascii_ws(c: u8) -> bool {
+    c == 0x20u8 || c == 0x9u8 || c == 0xAu8 || c == 0xDu8
+}
+
+/// Strict RFC 3629 UTF-8 decode at `i`. Returns `(scalar, width)`; `width == 0`
+/// means the bytes at `i` are not a valid UTF-8 scalar.
+priv fn utf8_scalar_strict(b: [u8], i: u64, n: u64) -> (u32, u64) {
+    let c0: u8 = b[i]
+    if c0 < 0x80u8 { return (c0.to_u32(), 1u64) }
+    if c0 < 0xC2u8 { return (0u32, 0u64) }
+    if c0 < 0xE0u8 {
+        if i + 1u64 >= n { return (0u32, 0u64) }
+        let c1: u8 = b[i + 1u64]
+        if (c1 & 0xC0u8) != 0x80u8 { return (0u32, 0u64) }
+        let cp: u32 = ((c0 & 0x1Fu8).to_u32() << 6u32) | (c1 & 0x3Fu8).to_u32()
+        return (cp, 2u64)
+    }
+    if c0 < 0xF0u8 {
+        if i + 2u64 >= n { return (0u32, 0u64) }
+        let c1: u8 = b[i + 1u64]
+        let c2: u8 = b[i + 2u64]
+        if (c1 & 0xC0u8) != 0x80u8 || (c2 & 0xC0u8) != 0x80u8 { return (0u32, 0u64) }
+        if c0 == 0xE0u8 && c1 < 0xA0u8 { return (0u32, 0u64) }
+        if c0 == 0xEDu8 && c1 >= 0xA0u8 { return (0u32, 0u64) }
+        let cp: u32 = ((c0 & 0x0Fu8).to_u32() << 12u32)
+            | ((c1 & 0x3Fu8).to_u32() << 6u32)
+            | (c2 & 0x3Fu8).to_u32()
+        return (cp, 3u64)
+    }
+    if c0 < 0xF5u8 {
+        if i + 3u64 >= n { return (0u32, 0u64) }
+        let c1: u8 = b[i + 1u64]
+        let c2: u8 = b[i + 2u64]
+        let c3: u8 = b[i + 3u64]
+        if (c1 & 0xC0u8) != 0x80u8 || (c2 & 0xC0u8) != 0x80u8 || (c3 & 0xC0u8) != 0x80u8 {
+            return (0u32, 0u64)
+        }
+        if c0 == 0xF0u8 && c1 < 0x90u8 { return (0u32, 0u64) }
+        if c0 == 0xF4u8 && c1 >= 0x90u8 { return (0u32, 0u64) }
+        let cp: u32 = ((c0 & 0x07u8).to_u32() << 18u32)
+            | ((c1 & 0x3Fu8).to_u32() << 12u32)
+            | ((c2 & 0x3Fu8).to_u32() << 6u32)
+            | (c3 & 0x3Fu8).to_u32()
+        return (cp, 4u64)
+    }
+    (0u32, 0u64)
+}
+
+/// Case-insensitive ASCII comparison of `s` against a lowercase `want`.
+priv fn eq_ascii_ci(s: str, want: str) -> bool {
+    let a: [u8] = s
+    let b: [u8] = want
+    if a.len != b.len { return false }
+    let i: u64 = 0u64
+    while i < a.len {
+        let ca: u8 = a[i]
+        if ca >= 0x41u8 && ca <= 0x5Au8 {
+            if ca + 0x20u8 != b[i] { return false }
+        } else if ca != b[i] {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn slice_eq_ascii_ci(b: [u8], start: u64, len: u64, want: str) -> bool {
+    let w: [u8] = want
+    if w.len != len { return false }
+    let i: u64 = 0u64
+    while i < len {
+        let ca: u8 = b[start + i]
+        if ca >= 0x41u8 && ca <= 0x5Au8 {
+            if ca + 0x20u8 != w[i] { return false }
+        } else if ca != w[i] {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+@inline(always)
+priv fn is_ascii_name_byte(c: u8) -> bool {
+    (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')
+        || c == '_' || c == ':' || c == '-' || c == '.'
+}
+
+/// Finds `encoding="..."` in an XML declaration at the start of `bytes`.
+/// Returns the declared name, or `.None` when there is no declaration or no
+/// encoding pseudo-attribute. The real parser validates the declaration.
+priv fn sniff_encoding_name(bytes: [u8], start: u64) -> Option<str> {
+    let n: u64 = bytes.len()
+    if n < start + 6u64 { return .None }
+    if bytes[start] != '<' || bytes[start + 1u64] != '?' || bytes[start + 2u64] != 'x'
+        || bytes[start + 3u64] != 'm' || bytes[start + 4u64] != 'l' {
+        return .None
+    }
+    if !is_ascii_ws(bytes[start + 5u64]) { return .None }
+    let i: u64 = start + 6u64
+    let limit: u64 = if n - i > 4096u64 { i + 4096u64 } else { n }
+    while i + 1u64 < limit {
+        while i < limit && is_ascii_ws(bytes[i]) { i += 1u64 }
+        if i + 1u64 >= limit { return .None }
+        if bytes[i] == '?' { return .None }
+        let name_start: u64 = i
+        while i < limit && is_ascii_name_byte(bytes[i]) { i += 1u64 }
+        let name_len: u64 = i - name_start
+        if name_len == 0u64 { return .None }
+        while i < limit && is_ascii_ws(bytes[i]) { i += 1u64 }
+        if i >= limit || bytes[i] != '=' { return .None }
+        i += 1u64
+        while i < limit && is_ascii_ws(bytes[i]) { i += 1u64 }
+        if i >= limit { return .None }
+        let q: u8 = bytes[i]
+        if q != '"' && q != '\'' { return .None }
+        i += 1u64
+        let val_start: u64 = i
+        while i < limit && bytes[i] != q {
+            if bytes[i] == '<' || bytes[i] == '&' { return .None }
+            i += 1u64
+        }
+        if i >= limit { return .None }
+        let val_end: u64 = i
+        i += 1u64
+        if slice_eq_ascii_ci(bytes, name_start, name_len, "encoding") {
+            let val: [u8] = bytes[val_start..val_end]
+            return try {
+                .Some(std.text.from_utf8_slice(val)?)
+            } catch {
+                std.Malformed { .. } => .None
+            }
+        }
+    }
+    .None
+}
+
+/// Maps an encoding name to an internal encoding number; `0` is unsupported.
+priv fn encoding_from_name(name: str) -> u8 {
+    if eq_ascii_ci(name, "utf-8") || eq_ascii_ci(name, "utf8") { return ENC_UTF8 }
+    if eq_ascii_ci(name, "us-ascii") || eq_ascii_ci(name, "ascii") { return ENC_ASCII }
+    if eq_ascii_ci(name, "iso-8859-1") || eq_ascii_ci(name, "iso_8859-1")
+        || eq_ascii_ci(name, "latin1") || eq_ascii_ci(name, "latin-1") {
+        return ENC_LATIN1
+    }
+    if eq_ascii_ci(name, "utf-16") || eq_ascii_ci(name, "utf16") { return ENC_UTF16 }
+    if eq_ascii_ci(name, "utf-16le") { return ENC_UTF16LE }
+    if eq_ascii_ci(name, "utf-16be") { return ENC_UTF16BE }
+    0u8
+}
+
+@cold
+priv fn make_decode_error(out: str, code: ErrorCode, move message: str) -> Error {
+    error_in_text(out, out.len(), code, message)
+}
+
+@inline(always)
+priv fn u16_at(b: [u8], i: u64, le: bool) -> u32 {
+    if le {
+        b[i].to_u32() | (b[i + 1u64].to_u32() << 8u32)
+    } else {
+        (b[i].to_u32() << 8u32) | b[i + 1u64].to_u32()
+    }
+}
+
+/// Transcodes UTF-16 (with or without BOM, `start` bytes already skipped) to
+/// normalized UTF-8: validates surrogates and XML `Char`, and turns CRLF/CR
+/// into LF.
+priv fn decode_utf16(bytes: [u8], le: bool, start: u64) -> str fails { Error } {
+    let out: str = std.text.with_capacity(bytes.len())
+    let n: u64 = bytes.len()
+    let i: u64 = start
+    while i < n {
+        if i + 1u64 >= n { fail make_decode_error(out, .InvalidUtf16, "truncated UTF-16 code unit") }
+        let u: u32 = u16_at(bytes, i, le)
+        i += 2u64
+        let cp: u32 = 0u32
+        if u >= 0xD800u32 && u <= 0xDBFFu32 {
+            if i + 1u64 >= n { fail make_decode_error(out, .InvalidUtf16, "unpaired UTF-16 high surrogate") }
+            let v: u32 = u16_at(bytes, i, le)
+            i += 2u64
+            if v < 0xDC00u32 || v > 0xDFFFu32 { fail make_decode_error(out, .InvalidUtf16, "invalid UTF-16 surrogate pair") }
+            cp = 0x10000u32 + ((u - 0xD800u32) << 10u32) + (v - 0xDC00u32)
+        } else if u >= 0xDC00u32 && u <= 0xDFFFu32 {
+            fail make_decode_error(out, .InvalidUtf16, "unpaired UTF-16 low surrogate")
+        } else {
+            cp = u
+        }
+        if !is_xml_char(cp) { fail make_decode_error(out, .InvalidChar, "character is not allowed in XML 1.0") }
+        if cp == 0xDu32 {
+            if i + 1u64 < n && u16_at(bytes, i, le) == 0xAu32 { i += 2u64 }
+            out.push_byte(0x0Au8)
+            continue
+        }
+        out.push_scalar(cp)
+    }
+    out
+}
+
+/// Decodes a single-byte-family input (`ENC_UTF8`, `ENC_ASCII`, `ENC_LATIN1`)
+/// to normalized UTF-8.
+priv fn decode_single(bytes: [u8], start: u64, mode: u8) -> str fails { Error } {
+    let out: str = std.text.with_capacity(bytes.len())
+    let n: u64 = bytes.len()
+    let i: u64 = start
+    while i < n {
+        let c: u8 = bytes[i]
+        if c >= 0x80u8 {
+            if mode == ENC_ASCII { fail make_decode_error(out, .InvalidEncoding, "non-ASCII byte in US-ASCII document") }
+            if mode == ENC_UTF8 {
+                let (cp, w) = utf8_scalar_strict(bytes, i, n)
+                if w == 0u64 { fail make_decode_error(out, .InvalidUtf8, "invalid UTF-8 sequence") }
+                if !is_xml_char(cp) { fail make_decode_error(out, .InvalidChar, "character is not allowed in XML 1.0") }
+                out.push_scalar(cp)
+                i += w
+                continue
+            }
+            let cp: u32 = c.to_u32()
+            out.push_scalar(cp)
+            i += 1u64
+            continue
+        }
+        let cp: u32 = c.to_u32()
+        if !is_xml_char(cp) { fail make_decode_error(out, .InvalidChar, "character is not allowed in XML 1.0") }
+        if cp == 0xDu32 {
+            if i + 1u64 < n && bytes[i + 1u64] == 0xAu8 { i += 1u64 }
+            out.push_byte(0x0Au8)
+            i += 1u64
+            continue
+        }
+        if c < 0x80u8 {
+            out.push_byte(c)
+        } else {
+            out.push_scalar(cp)
+        }
+        i += 1u64
+    }
+    out
+}
+
+/// Byte offsets of the start of each line in normalized text.
+priv fn build_line_starts(text: str) -> Vec<u64> {
+    let starts: Vec<u64> = [0u64]
+    let b: [u8] = text
+    let i: u64 = 0u64
+    let n: u64 = b.len
+    while i < n {
+        if b[i] == 0x0Au8 {
+            starts.push(i + 1u64)
+        }
+        i += 1u64
+    }
+    starts
+}
+
+priv fn finish_normalized(move text: str, encoding: u8) -> Normalized {
+    let starts: Vec<u64> = build_line_starts(text)
+    Normalized { text, encoding, line_starts: starts }
+}
+
+/// Normalizes an XML document entity's bytes to UTF-8 text with LF line ends.
+priv fn normalize(bytes: [u8], opts: Options) -> Normalized fails { Error } {
+    let n: u64 = bytes.len()
+    if n > opts.max_input_bytes.to_u64() {
+        fail error_at(n, 1u64, 1u64, .LimitExceeded { limit: .InputBytes }, "input is larger than max_input_bytes")
+    }
+    if n >= 4u64 {
+        let b0: u8 = bytes[0]
+        let b1: u8 = bytes[1]
+        let b2: u8 = bytes[2]
+        let b3: u8 = bytes[3]
+        if (b0 == 0xFFu8 && b1 == 0xFEu8 && b2 == 0x00u8 && b3 == 0x00u8)
+            || (b0 == 0x00u8 && b1 == 0x00u8 && b2 == 0xFEu8 && b3 == 0xFFu8)
+            || (b0 == 0x00u8 && b1 == 0x00u8 && b2 == 0xFFu8 && b3 == 0xFEu8)
+            || (b0 == 0xFEu8 && b1 == 0xFFu8 && b2 == 0x00u8 && b3 == 0x00u8)
+            || (b0 == 0x00u8 && b1 == 0x00u8 && b2 == 0x00u8 && b3 == 0x3Cu8)
+            || (b0 == 0x3Cu8 && b1 == 0x00u8 && b2 == 0x00u8 && b3 == 0x00u8) {
+            fail error_at(0u64, 1u64, 1u64, .UnsupportedEncoding, "UTF-32 is not supported")
+        }
+    }
+    if n >= 2u64 && bytes[0] == 0xFEu8 && bytes[1] == 0xFFu8 {
+        let text_hi: str = decode_utf16(bytes, false, 2u64)?
+        return finish_utf16(move text_hi, ENC_UTF16BE)?
+    }
+    if n >= 2u64 && bytes[0] == 0xFFu8 && bytes[1] == 0xFEu8 {
+        let text_lo: str = decode_utf16(bytes, true, 2u64)?
+        return finish_utf16(move text_lo, ENC_UTF16LE)?
+    }
+    if n >= 2u64 && bytes[0] == 0x00u8 && bytes[1] == 0x3Cu8 {
+        let text_be: str = decode_utf16(bytes, false, 0u64)?
+        return finish_utf16(move text_be, ENC_UTF16BE)?
+    }
+    if n >= 2u64 && bytes[0] == 0x3Cu8 && bytes[1] == 0x00u8 {
+        let text_le: str = decode_utf16(bytes, true, 0u64)?
+        return finish_utf16(move text_le, ENC_UTF16LE)?
+    }
+    let start: u64 = 0u64
+    let forced_utf8: bool = n >= 3u64 && bytes[0] == 0xEFu8 && bytes[1] == 0xBBu8 && bytes[2] == 0xBFu8
+    if forced_utf8 { start = 3u64 }
+    let mode: u8 = ENC_UTF8
+    let declared: Option<str> = sniff_encoding_name(bytes, start)
+    if declared is .Some(dn) {
+        let k: u8 = encoding_from_name(dn)
+        if k == 0u8 { fail error_at(start, 1u64, 1u64, .UnsupportedEncoding, "unsupported character encoding") }
+        if k == ENC_UTF16 || k == ENC_UTF16LE || k == ENC_UTF16BE {
+            fail error_at(start, 1u64, 1u64, .InvalidEncoding, "encoding declaration does not match the byte stream")
+        }
+        if forced_utf8 && k != ENC_UTF8 {
+            fail error_at(start, 1u64, 1u64, .InvalidEncoding, "encoding declaration does not match the UTF-8 byte order mark")
+        }
+        mode = k
+    }
+    let text: str = decode_single(bytes, start, mode)?
+    finish_normalized(move text, mode)
+}
+
+/// Validates the declared encoding of an already decoded UTF-16 document.
+@cold
+priv fn finish_utf16(move text: str, kind: u8) -> Normalized fails { Error } {
+    let b: [u8] = text
+    let declared: Option<str> = sniff_encoding_name(b, 0u64)
+    if declared is .Some(dn) {
+        let k: u8 = encoding_from_name(dn)
+        if k == 0u8 { fail error_in_text(text, 0u64, .UnsupportedEncoding, "unsupported character encoding") }
+        if k != ENC_UTF16 && k != kind {
+            fail error_in_text(text, 0u64, .InvalidEncoding, "encoding declaration does not match the byte stream")
+        }
+    }
+    finish_normalized(move text, kind)
+}

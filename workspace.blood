@@ -1,0 +1,4 @@
+/// The pure XML library at the root, plus the CLI and runnable examples.
+Workspace {
+    members: [".", "cli", "examples"]
+}

@@ -1,0 +1,117 @@
+/// Error codes, positioned diagnostics, and line/column helper.
+namespace sangue.xml
+
+/// Which configurable limit was exceeded.
+@repr(u8)
+@derive(Copy, Eq, Show)
+pub enum LimitKind {
+    InputBytes
+    Depth
+    Nodes
+    Attributes
+    NameBytes
+    TokenBytes
+    EntityDepth
+    EntityDeclarations
+    EntityExpansion
+}
+
+/// Classification of an XML well-formedness error.
+@derive(Copy, Eq, Show)
+pub enum ErrorCode {
+    InvalidUtf8
+    InvalidUtf16
+    InvalidEncoding
+    UnsupportedEncoding
+    InvalidChar
+    InvalidDecl
+    UnsupportedVersion
+    InvalidName
+    InvalidReference
+    MalformedTag
+    MalformedAttribute
+    MalformedComment
+    MalformedPi
+    MalformedCdata
+    MalformedDoctype
+    MalformedDtd
+    MismatchedTag
+    NoRootElement
+    MultipleRootElements
+    ContentAfterRoot
+    DuplicateAttribute
+    DuplicateExpandedAttribute
+    UndeclaredEntity
+    RecursiveEntity
+    UnparsedEntityReference
+    ExternalEntityInAttribute
+    ExternalEntityForbidden
+    InvalidNamespace
+    UndeclaredPrefix
+    ReservedPrefix
+    LimitExceeded { limit: LimitKind }
+    EntityBudgetExceeded
+}
+
+/// An XML well-formedness diagnostic.
+///
+/// `offset` is a 0-based byte offset into the normalized document text (BOM
+/// removed, line endings normalized to LF, encoding converted to UTF-8).
+/// `line` and `column` are 1-based; `column` counts Unicode scalars.
+@derive(Eq)
+pub struct Error {
+    pub code: ErrorCode
+    pub offset: u64
+    pub line: u64
+    pub column: u64
+    pub message: str
+}
+
+impl std.Show for Error {
+    fn show(e: Self, mut s: str) {
+        s.push("line ")
+        s.push_u64(e.line)
+        s.push(", column ")
+        s.push_u64(e.column)
+        s.push(": ")
+        s.push(e.message)
+    }
+}
+
+/// Computes the 1-based line and scalar column of `offset` in valid UTF-8 text.
+@cold
+priv fn line_col_of(text: str, offset: u64) -> (u64, u64) {
+    let b: [u8] = text
+    let n: u64 = b.len
+    let lim: u64 = if offset > n { n } else { offset }
+    let line: u64 = 1u64
+    let col: u64 = 1u64
+    let i: u64 = 0u64
+    while i < lim {
+        let c: u8 = b[i]
+        if c == 0x0Au8 {
+            line += 1u64
+            col = 1u64
+            i += 1u64
+            continue
+        }
+        if (c & 0xC0u8) != 0x80u8 {
+            col += 1u64
+        }
+        i += 1u64
+    }
+    (line, col)
+}
+
+/// Builds an error positioned in `text` at `offset`.
+@cold
+priv fn error_in_text(text: str, offset: u64, code: ErrorCode, move message: str) -> Error {
+    let (line, column) = line_col_of(text, offset)
+    Error { code, offset, line, column, message }
+}
+
+/// Builds an error with an explicit position (used before any text exists).
+@cold
+priv fn error_at(offset: u64, line: u64, column: u64, code: ErrorCode, move message: str) -> Error {
+    Error { code, offset, line, column, message }
+}

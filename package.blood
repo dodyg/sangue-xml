@@ -1,0 +1,9 @@
+/// sangue_xml: a pure-Blood, non-validating XML 1.0 + Namespaces 1.0 parser,
+/// read-only document tree, and writer.
+/// The library has no host capabilities, no FFI, and no external dependencies.
+Package {
+    name: "sangue_xml"
+    version: "0.1.0"
+    src: "."
+    caps: []
+}

@@ -1,0 +1,10 @@
+/// Small runnable examples of using the sangue-xml library.
+Package {
+    name: "sangue_xml.examples"
+    version: "0.1.0"
+    src: "."
+    entry: "sangue.xml.examples.main"
+    deps: [Dep { name: "sangue_xml" }]
+    caps: [.Env, .Stdio]
+    test_caps: [.Env, .Stdio]
+}

@@ -1,0 +1,9 @@
+/// Small runnable examples of using sangue-xml.
+namespace sangue.xml.examples
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        std.sys.Stdio.write_out("sangue-xml examples: run `blood run sangue.xml.examples.main`\n") ?? ()
+        0u8
+    }
+}

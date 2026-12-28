@@ -1,0 +1,151 @@
+/// Unit tests for encoding detection, decoding, and EOL normalization.
+namespace sangue.xml
+
+priv fn norm_text(bytes: [u8]) -> str fails { Error } {
+    let n: Normalized = normalize(bytes, Options {})?
+    n.text
+}
+
+priv fn err_code(bytes: [u8]) -> ErrorCode {
+    try {
+        let _ = normalize(bytes, Options {})?
+        ErrorCode.MalformedTag
+    } catch {
+        e => e.code
+    }
+}
+
+priv fn utf16_bytes(s: str, le: bool, bom: bool) -> Vec<u8> {
+    let out: Vec<u8> = []
+    if bom {
+        if le {
+            out.push(0xFFu8)
+            out.push(0xFEu8)
+        } else {
+            out.push(0xFEu8)
+            out.push(0xFFu8)
+        }
+    }
+    let b: [u8] = s
+    let i: u64 = 0u64
+    while i < b.len {
+        let c: u32 = b[i].to_u32()
+        if le {
+            out.push((c & 0xFFu32).to_u8())
+            out.push((c >> 8u32).to_u8())
+        } else {
+            out.push((c >> 8u32).to_u8())
+            out.push((c & 0xFFu32).to_u8())
+        }
+        i += 1u64
+    }
+    out
+}
+
+priv fn bytes_of_ascii(s: str) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let b: [u8] = s
+    let i: u64 = 0u64
+    while i < b.len {
+        out.push(b[i])
+        i += 1u64
+    }
+    out
+}
+
+test "utf-8 crlf and cr normalize to lf" {
+    assert norm_text("<a>\r\nx\r\ny\rz</a>")? == "<a>\nx\ny\nz</a>"
+}
+
+test "utf-8 bom is stripped and line starts are recorded" {
+    try {
+        let n: Normalized = normalize("\u{FEFF}<a>\n<b/></a>", Options {})?
+        assert n.text == "<a>\n<b/></a>"
+        assert n.encoding == ENC_UTF8
+        assert n.line_starts.len() == 2u64
+        assert n.line_starts[0] == 0u64
+        assert n.line_starts[1] == 4u64
+    } catch {
+        e => assert false
+    }
+}
+
+test "utf-16le and utf-16be decode with and without bom" {
+    assert norm_text(utf16_bytes("<a>hi</a>", true, true).view_of())? == "<a>hi</a>"
+    assert norm_text(utf16_bytes("<a>hi</a>", false, true).view_of())? == "<a>hi</a>"
+    assert norm_text(utf16_bytes("<a>hi</a>", true, false).view_of())? == "<a>hi</a>"
+    assert norm_text(utf16_bytes("<a>hi</a>", false, false).view_of())? == "<a>hi</a>"
+}
+
+test "utf-16 decodes surrogate pairs and normalizes crlf" {
+    // BOM, '<a>', U+1F600 as D83D DE00, CRLF, '</a>' in UTF-16LE.
+    let bytes: [u8] = [
+        0xFFu8, 0xFEu8, 0x3Cu8, 0x00u8, 0x61u8, 0x00u8, 0x3Eu8, 0x00u8,
+        0x3Du8, 0xD8u8, 0x00u8, 0xDEu8, 0x0Du8, 0x00u8, 0x0Au8, 0x00u8,
+        0x3Cu8, 0x00u8, 0x2Fu8, 0x00u8, 0x61u8, 0x00u8, 0x3Eu8, 0x00u8,
+    ]
+    assert norm_text(bytes)? == "<a>\u{1F600}\n</a>"
+}
+
+test "declared latin-1 is transcoded to utf-8" {
+    let bytes: Vec<u8> = bytes_of_ascii("<?xml version=\"1.0\" encoding=\"ISO-8859-1\"?><a>")
+    bytes.push(0xE9u8)
+    bytes.push_str("</a>")
+    let out: str = norm_text(bytes.view_of())?
+    assert out == "<?xml version=\"1.0\" encoding=\"ISO-8859-1\"?><a>é</a>"
+}
+
+test "declared ascii rejects high bytes" {
+    let bytes: Vec<u8> = bytes_of_ascii("<?xml version=\"1.0\" encoding=\"US-ASCII\"?>")
+    bytes.push(0xE9u8)
+    assert err_code(bytes.view_of()) is .InvalidEncoding
+}
+
+test "invalid utf-8 and disallowed characters fail" {
+    let bad_ff: Vec<u8> = bytes_of_ascii("<a>")
+    bad_ff.push(0xFFu8)
+    bad_ff.push_str("</a>")
+    assert err_code(bad_ff.view_of()) is .InvalidUtf8
+
+    let overlong: Vec<u8> = bytes_of_ascii("<a>")
+    overlong.push(0xC0u8)
+    overlong.push(0xAFu8)
+    overlong.push_str("</a>")
+    assert err_code(overlong.view_of()) is .InvalidUtf8
+
+    let ctrl: Vec<u8> = bytes_of_ascii("<a>")
+    ctrl.push(0x01u8)
+    ctrl.push_str("</a>")
+    assert err_code(ctrl.view_of()) is .InvalidChar
+
+    let nul: Vec<u8> = bytes_of_ascii("<a>")
+    nul.push(0x00u8)
+    nul.push_str("</a>")
+    assert err_code(nul.view_of()) is .InvalidChar
+
+    assert err_code("<a>\u{FFFE}</a>") is .InvalidChar
+}
+
+test "utf-32 and unsupported encodings fail" {
+    let b32: [u8] = [0xFFu8, 0xFEu8, 0x00u8, 0x00u8, 0x3Cu8, 0x00u8, 0x00u8, 0x00u8]
+    assert err_code(b32) is .UnsupportedEncoding
+    let bytes: Vec<u8> = bytes_of_ascii("<?xml version=\"1.0\" encoding=\"Shift_JIS\"?><a/>")
+    assert err_code(bytes.view_of()) is .UnsupportedEncoding
+}
+
+test "utf-16 unpaired surrogate and odd length fail" {
+    let bytes: [u8] = [0xFFu8, 0xFEu8, 0x00u8, 0xD8u8, 0x3Cu8, 0x00u8]
+    assert err_code(bytes) is .InvalidUtf16
+    let odd: [u8] = [0xFFu8, 0xFEu8, 0x3Cu8]
+    assert err_code(odd) is .InvalidUtf16
+}
+
+test "input larger than max_input_bytes fails" {
+    let opts: Options = Options { max_input_bytes: 3u32 }
+    try {
+        let _ = normalize(b"<a/>", opts)?
+        assert false
+    } catch {
+        e => assert e.code is .LimitExceeded
+    }
+}
