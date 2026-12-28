@@ -94,6 +94,17 @@ priv fn scan_nmtoken_bytes(b: [u8], start: u64, limit: u64) -> u64 {
     i
 }
 
+/// Whether `s` contains a colon.
+priv fn has_colon(s: str) -> bool {
+    let b: [u8] = s
+    let i: u64 = 0u64
+    while i < b.len {
+        if b[i] == 0x3Au8 { return true }
+        i += 1u64
+    }
+    false
+}
+
 /// Whether `s` is a valid `NCName` (no colon).
 priv fn is_valid_ncname(s: str) -> bool {
     let b: [u8] = s

@@ -292,3 +292,34 @@ test "doctype grammar errors" {
     assert parse_err_code("<!DOCTYPE a [<!ATTLIST a x BOGUS #IMPLIED>]><a/>") is .MalformedDtd
     assert parse_err_option("<!DOCTYPE a [<!NOTATION n SYSTEM 'x'>]><a/>") is .None
 }
+
+test "mixed content allows optional star and invalid forms fail" {
+    assert parse_err_option("<!DOCTYPE a [<!ELEMENT a (#PCDATA)*>]><a/>") is .None
+    assert parse_err_code("<!DOCTYPE a [<!ELEMENT a (#PCDATA|b)>]><a/>") is .MalformedDtd
+    assert parse_err_option("<!DOCTYPE a [<!ELEMENT a (#PCDATA|b)*>]><a/>") is .None
+}
+
+test "namespace declaration values use declared attribute types" {
+    let src = "<!DOCTYPE foo [<!ATTLIST foo xmlns:a CDATA #IMPLIED xmlns:b NMTOKEN #IMPLIED>]><foo xmlns:a=\"urn:x\" xmlns:b=\" urn:x \"><b a:x=\"1\" b:x=\"2\"/></foo>"
+    assert parse_err_code(src) is .DuplicateExpandedAttribute
+}
+
+test "colons are rejected in PI targets, entity names, and notation names" {
+    assert parse_err_code("<?a:b x?><foo/>") is .InvalidNamespace
+    assert parse_err_code("<!DOCTYPE foo [<!ENTITY a:b \"x\">]><foo/>") is .InvalidNamespace
+    assert parse_err_code("<!DOCTYPE foo [<!ENTITY % a:b \"x\">]><foo/>") is .InvalidNamespace
+    assert parse_err_code("<!DOCTYPE foo [<!NOTATION a:b SYSTEM \"x\">]><foo/>") is .InvalidNamespace
+    assert parse_err_code("<!DOCTYPE foo [<!ENTITY a:b \"x\">]><foo>&a:b;</foo>") is .InvalidNamespace
+    assert parse_err_option("<!DOCTYPE foo [<!ATTLIST p:a x CDATA #IMPLIED>]><p:a xmlns:p=\"u\"/>") is .None
+}
+
+test "internal parameter entity reference relaxes Entity Declared" {
+    let src = "<!DOCTYPE foo [<!ENTITY % pe \"<!ENTITY ent1 'text'>\">%pe;]><foo>&ent2;</foo>"
+    let doc: Document = parse(src)?
+    assert doc.skipped_entity_count() == 1u64
+    let r = root_of(doc)
+    let n = doc.first_child(r) ?? NodeId { idx: 0u32 }
+    assert doc.kind(n) is .SkippedEntity
+    assert doc.local_name(n) == "ent2"
+    assert parse_err_code("<?xml version=\"1.0\" standalone=\"yes\"?><!DOCTYPE foo [<!ENTITY % pe \"\">%pe;]><foo>&ent2;</foo>") is .UndeclaredEntity
+}

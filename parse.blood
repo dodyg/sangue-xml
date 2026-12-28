@@ -62,6 +62,7 @@ priv struct Parser {
     saw_unread_pe: bool,
     standalone: u8,
     stop_decls: bool,
+    saw_pe_ref: bool,
     seen_doctype: bool,
     last_top: u32,
 }
@@ -110,6 +111,7 @@ priv fn Parser.new(move norm: Normalized, opts: Options) -> Parser {
         saw_unread_pe: false,
         standalone: 0u8,
         stop_decls: false,
+        saw_pe_ref: false,
         seen_doctype: false,
         last_top: 0u32,
     }
@@ -504,6 +506,9 @@ priv fn Parser.parse_ref_bytes(p: Parser, b: [u8], start: u64, limit: u64, at: u
         fail p.err_at_offset(at, .InvalidReference, "entity reference must end with ';'")
     }
     let name: str = utf8_copy(b, i, end)?
+    if has_colon(name) {
+        fail p.err_at_offset(at, .InvalidNamespace, "entity names must not contain a colon in a namespace-well-formed document")
+    }
     RefParse { kind: 2u8, ch: 0u32, name, next: end + 1u64 }
 }
 
@@ -585,6 +590,9 @@ priv fn Parser.parse_pi(mut p: Parser) -> (str, str, u64) fails { Error } {
     let target: str = p.read_name()?
     if eq_ascii_ci(target, "xml") {
         fail p.err_at_offset(off, .MalformedPi, "processing instruction target 'xml' is reserved")
+    }
+    if has_colon(target) {
+        fail p.err_at_offset(off, .InvalidNamespace, "processing instruction targets must not contain a colon in a namespace-well-formed document")
     }
     let data: str = ""
     if p.looking_at("?>") {
@@ -1020,7 +1028,7 @@ priv fn Parser.parse_start_tag(mut p: Parser) fails { Error } {
         p.expect_byte('=', .MalformedAttribute, "expected '=' after attribute name")?
         p.skip_s()
         let raw_val: str = p.read_att_literal_raw()?
-        let non_cdata: bool = !(aname == "xmlns" || starts_with_xmlns_colon(aname)) && p.decl_is_non_cdata(elem_raw, aname)
+        let non_cdata: bool = p.decl_is_non_cdata(elem_raw, aname)
         let val: str = p.normalize_att_raw(raw_val, non_cdata)?
         raw_attrs.push(RawAttr { name: aname, value: val, offset: attr_off })
     }
@@ -1443,7 +1451,7 @@ priv fn Parser.lookup_pe(p: Parser, name: str) -> Option<u32> {
 }
 
 priv fn Parser.external_decls_possible(p: Parser) -> bool {
-    p.saw_external_subset || p.saw_unread_pe
+    p.saw_external_subset || p.saw_unread_pe || p.saw_pe_ref
 }
 
 /// Whether an attribute declared for `elem_raw` has a non-CDATA type (and so
@@ -1685,6 +1693,10 @@ priv fn Parser.parse_pe_reference(mut p: Parser) fails { Error } {
     p.advance()
     let name: str = p.read_name()?
     p.expect_byte(';', .MalformedDtd, "parameter entity reference must end with ';'")?
+    p.saw_pe_ref = true
+    if has_colon(name) {
+        fail p.err_at_offset(at, .InvalidNamespace, "entity names must not contain a colon in a namespace-well-formed document")
+    }
     let found: Option<u32> = p.lookup_pe(name)
     if found is .None {
         if p.external_decls_possible() && p.standalone != 1u8 {
@@ -1837,6 +1849,9 @@ priv fn Parser.parse_entity_decl(mut p: Parser) fails { Error } {
             fail p.err_at_offset(off, .MalformedDtd, "ENTITY % needs a name")
         }
         let name: str = p.read_name()?
+        if has_colon(name) {
+            fail p.err_at_offset(off, .InvalidNamespace, "entity names must not contain a colon in a namespace-well-formed document")
+        }
         if !p.skip_s() {
             fail p.err_at_offset(off, .MalformedDtd, "ENTITY needs a value")
         }
@@ -1862,6 +1877,9 @@ priv fn Parser.parse_entity_decl(mut p: Parser) fails { Error } {
         fail p.err_at_offset(off, .MalformedDtd, "expected a parameter entity value")
     }
     let name: str = p.read_name()?
+    if has_colon(name) {
+        fail p.err_at_offset(off, .InvalidNamespace, "entity names must not contain a colon in a namespace-well-formed document")
+    }
     if !p.skip_s() {
         fail p.err_at_offset(off, .MalformedDtd, "ENTITY needs a value")
     }
@@ -1888,7 +1906,10 @@ priv fn Parser.parse_entity_decl(mut p: Parser) fails { Error } {
             if !p.skip_s() {
                 fail p.err_at_offset(off, .MalformedDtd, "NDATA needs a notation name")
             }
-            let _notation: str = p.read_name()?
+            let notation: str = p.read_name()?
+            if has_colon(notation) {
+                fail p.err_at_offset(off, .InvalidNamespace, "notation names must not contain a colon in a namespace-well-formed document")
+            }
             unparsed = true
         }
         p.skip_s()
@@ -2261,11 +2282,10 @@ priv fn Parser.parse_contentspec(mut p: Parser, depth: u32) fails { Error } {
             names += 1u64
         }
         p.expect_byte(')', .MalformedDtd, "expected ')' in mixed content")?
-        if names > 0u64 {
-            if (p.peek() ?? 0u8) != '*' {
-                fail p.err_at_offset(off, .MalformedDtd, "mixed content with element names must end with ')*'")
-            }
+        if (p.peek() ?? 0u8) == '*' {
             p.advance()
+        } else if names > 0u64 {
+            fail p.err_at_offset(off, .MalformedDtd, "mixed content with element names must end with ')*'")
         }
         return
     }
@@ -2322,7 +2342,10 @@ priv fn Parser.parse_notation_decl(mut p: Parser) fails { Error } {
     if !p.skip_s() {
         fail p.err_at_offset(off, .MalformedDtd, "NOTATION needs a name")
     }
-    let _name: str = p.read_name()?
+    let not_name: str = p.read_name()?
+    if has_colon(not_name) {
+        fail p.err_at_offset(off, .InvalidNamespace, "notation names must not contain a colon in a namespace-well-formed document")
+    }
     if !p.skip_s() {
         fail p.err_at_offset(off, .MalformedDtd, "NOTATION needs an external or public identifier")
     }

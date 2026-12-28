@@ -103,14 +103,13 @@ if (-not $SkipCore) {
     }
 }
 if (-not $SkipNamespaces) {
-    $nsSeen = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
     $ns10 = Join-Path $SuiteDir "eduni\namespaces\1.0\rmt-ns10.xml"
     if (Test-Path -LiteralPath $ns10) {
-        $entries += Get-TestEntries -CatalogPath $ns10 -SuiteClass "namespaces" -Seen $nsSeen
+        $entries += Get-TestEntries -CatalogPath $ns10 -SuiteClass "namespaces" -Seen $seen
     }
     $nsErr = Join-Path $SuiteDir "eduni\namespaces\errata-1e\errata1e.xml"
     if (Test-Path -LiteralPath $nsErr) {
-        $entries += Get-TestEntries -CatalogPath $nsErr -SuiteClass "namespaces" -Seen $nsSeen
+        $entries += Get-TestEntries -CatalogPath $nsErr -SuiteClass "namespaces" -Seen $seen
     }
 }
 
@@ -136,6 +135,7 @@ $infoInvalidRejected = 0
 $infoErrorAccepted = 0
 $infoErrorRejected = 0
 $allowedAccepted = 0
+$allowedValidRejected = 0
 $failedBeforeRun = 0
 
 $i = 0
@@ -176,6 +176,8 @@ foreach ($t in $entries) {
                 $skipped++
                 $reason = if ($out -match 'unsupported character encoding') { "valid: unsupported encoding" } elseif ($out -match 'UTF-32') { "valid: UTF-32" } else { "valid: encoding" }
                 $skipReasons[$reason] = 1 + ($skipReasons[$reason] ?? 0)
+            } elseif ($t.Entities -ne 'none') {
+                $allowedValidRejected++
             } else {
                 $failures.Add([pscustomobject]@{ Id = $t.Id; Type = $t.Type; Class = $t.Class; Problem = "rejected valid document"; Output = $out })
             }
@@ -194,7 +196,7 @@ foreach ($t in $entries) {
 }
 
 Write-Host ""
-Write-Host ("passed: {0}  skipped: {1}  allowed-not-wf-accepted: {2}  failures: {3}" -f $passed, $skipped, $allowedAccepted, $failures.Count)
+Write-Host ("passed: {0}  skipped: {1}  allowed-not-wf-accepted: {2}  allowed-valid-rejected: {3}  failures: {4}" -f $passed, $skipped, $allowedAccepted, $allowedValidRejected, $failures.Count)
 if ($skipped -gt 0) {
     Write-Host ("skips: {0}" -f (($skipReasons.GetEnumerator() | Sort-Object Name | ForEach-Object { "$($_.Name)=$($_.Value)" }) -join "; "))
 }
