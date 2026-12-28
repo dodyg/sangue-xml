@@ -1,0 +1,38 @@
+/// Micro-benchmarks for `blood bench`: parsing and parse+write round trips over
+/// a representative XML document (no file I/O; the CLI `bench` command covers
+/// large files).
+namespace sangue.xml
+
+priv const BENCH_DOC: str = r#"<?xml version="1.0" encoding="UTF-8"?>
+<catalog xmlns="urn:catalog" xmlns:p="urn:props" count="42">
+    <item id="1" p:kind="a"><name>First &amp; best</name><qty>3</qty></item>
+    <item id="2" p:kind="b"><name>Second &lt;item&gt;</name><qty>7</qty></item>
+    <item id="3"><name><![CDATA[Third & raw]]></name><qty>0</qty><!-- note --></item>
+    <?page 2?>
+</catalog>
+"#
+
+priv fn bench_doc_or_empty() -> Document {
+    parse(BENCH_DOC) ?? Document { nodes: [], attrs: [], source: "", line_starts: [] }
+}
+
+/// Parses BENCH_DOC repeatedly; returns the accumulated node count.
+pub fn bench_parse_medium(mut b: std.perf.Bencher) -> u64 {
+    let acc: u64 = 0u64
+    while b.step() {
+        let doc: Document = bench_doc_or_empty()
+        acc = acc.wrapping_add(doc.node_count())
+    }
+    acc
+}
+
+/// Parses and writes BENCH_DOC repeatedly; returns the accumulated output bytes.
+pub fn bench_roundtrip_medium(mut b: std.perf.Bencher) -> u64 {
+    let acc: u64 = 0u64
+    while b.step() {
+        let doc: Document = bench_doc_or_empty()
+        let out: str = write(doc)
+        acc = acc.wrapping_add(out.len()).wrapping_add(doc.node_count())
+    }
+    acc
+}

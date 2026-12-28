@@ -1,0 +1,316 @@
+/// Read-only XML document tree: a flat preorder tape of nodes plus a shared
+/// attribute table. Node ids are indices that stay valid for the document's
+/// lifetime.
+namespace sangue.xml
+
+/// The kind of a node in a [[Document]].
+@repr(u8)
+@derive(Copy, Eq, Show)
+pub enum NodeKind {
+    Element
+    Text
+    Comment
+    Pi
+    /// An external entity reference that was recognized but not read
+    /// (XML 1.0 §4.4.3). `value` is the entity name.
+    SkippedEntity
+}
+
+/// A node handle inside a [[Document]].
+@derive(Copy, Eq)
+pub struct NodeId {
+    priv idx: u32
+}
+
+/// A resolved XML name: namespace URI, local part, and the original prefix
+/// (empty when the name was unprefixed).
+@derive(Eq, Show)
+pub struct QName {
+    pub local: str
+    pub prefix: str
+    pub uri: str
+}
+
+/// A resolved attribute name and its normalized value.
+@derive(Eq, Show)
+pub struct Attr {
+    pub local: str
+    pub prefix: str
+    pub uri: str
+    pub value: str
+}
+
+/// A position in the normalized document text.
+///
+/// `offset` is the 0-based byte offset; `line` and `column` are 1-based and
+/// count Unicode scalars. For nodes produced inside an entity expansion the
+/// position is the entity reference site.
+@derive(Copy, Eq, Show)
+pub struct Position {
+    pub offset: u64
+    pub line: u64
+    pub column: u64
+}
+
+priv struct NodeRec {
+    kind: NodeKind,
+    local: str,
+    prefix: str,
+    uri: str,
+    value: str,
+    attr_start: u32,
+    attr_len: u32,
+    first_child: u32,
+    next_sibling: u32,
+    parent: u32,
+    offset: u64,
+}
+
+/// A parsed XML document.
+///
+/// `Document` owns its normalized source text (UTF-8, LF line ends) and the
+/// decoded names and values of its nodes, so no lifetime is tied to the input.
+pub struct Document {
+    priv nodes: Vec<NodeRec>,
+    priv attrs: Vec<Attr>,
+    priv source: str,
+    priv line_starts: Vec<u64>,
+}
+
+pub fn Document.node_count(d: Document) -> u64 {
+    d.nodes.len()
+}
+
+pub fn Document.element_count(d: Document) -> u64 {
+    let count: u64 = 0u64
+    for i in 0..d.nodes.len() {
+        if d.nodes[i].kind == .Element {
+            count += 1u64
+        }
+    }
+    count
+}
+
+pub fn Document.attribute_count(d: Document) -> u64 {
+    d.attrs.len()
+}
+
+pub fn Document.skipped_entity_count(d: Document) -> u64 {
+    let count: u64 = 0u64
+    for i in 0..d.nodes.len() {
+        if d.nodes[i].kind == .SkippedEntity {
+            count += 1u64
+        }
+    }
+    count
+}
+
+/// The root element, if the document has one.
+pub fn Document.root(d: Document) -> Option<NodeId> {
+    let i: u64 = 0u64
+    while i < d.nodes.len() {
+        let n = d.nodes[i]
+        if n.kind == .Element && n.parent == 0u32 {
+            return .Some(NodeId { idx: i.to_u32() })
+        }
+        i += 1u64
+    }
+    .None
+}
+
+/// The normalized source text of the document.
+pub fn Document.source(d: Document) -> str {
+    d.source.clone()
+}
+
+pub fn Document.kind(d: Document, id: NodeId) -> NodeKind {
+    d.nodes[id.idx.to_u64()].kind
+}
+
+pub fn Document.name(d: Document, id: NodeId) -> QName {
+    let n = d.nodes[id.idx.to_u64()]
+    QName { local: n.local.clone(), prefix: n.prefix.clone(), uri: n.uri.clone() }
+}
+
+pub fn Document.local_name(d: Document, id: NodeId) -> str {
+    d.nodes[id.idx.to_u64()].local.clone()
+}
+
+pub fn Document.prefix(d: Document, id: NodeId) -> str {
+    d.nodes[id.idx.to_u64()].prefix.clone()
+}
+
+pub fn Document.namespace_uri(d: Document, id: NodeId) -> str {
+    d.nodes[id.idx.to_u64()].uri.clone()
+}
+
+/// The node's text value: character data for a `Text` node, the comment body,
+/// PI data (target is [[Document.local_name]]), or the entity name for a
+/// `SkippedEntity`. Empty for elements.
+pub fn Document.value(d: Document, id: NodeId) -> str {
+    d.nodes[id.idx.to_u64()].value.clone()
+}
+
+/// The concatenated direct `Text` children of a node (usually an element).
+pub fn Document.text(d: Document, id: NodeId) -> str {
+    let out: str = std.text.with_capacity(16u64)
+    let n = d.nodes[id.idx.to_u64()]
+    let c: u32 = n.first_child
+    while c != 0u32 {
+        let child = d.nodes[(c - 1u32).to_u64()]
+        if child.kind == .Text {
+            out.push(child.value)
+        }
+        c = child.next_sibling
+    }
+    out
+}
+
+pub fn Document.first_child(d: Document, id: NodeId) -> Option<NodeId> {
+    let c: u32 = d.nodes[id.idx.to_u64()].first_child
+    if c == 0u32 { return .None }
+    .Some(NodeId { idx: c - 1u32 })
+}
+
+pub fn Document.next_sibling(d: Document, id: NodeId) -> Option<NodeId> {
+    let s: u32 = d.nodes[id.idx.to_u64()].next_sibling
+    if s == 0u32 { return .None }
+    .Some(NodeId { idx: s - 1u32 })
+}
+
+pub fn Document.parent(d: Document, id: NodeId) -> Option<NodeId> {
+    let p: u32 = d.nodes[id.idx.to_u64()].parent
+    if p == 0u32 { return .None }
+    .Some(NodeId { idx: p - 1u32 })
+}
+
+/// Direct children of a node in document order.
+pub fn Document.children(d: Document, id: NodeId) -> Vec<NodeId> {
+    let out: Vec<NodeId> = []
+    let mut_child: u32 = d.nodes[id.idx.to_u64()].first_child
+    while mut_child != 0u32 {
+        out.push(NodeId { idx: mut_child - 1u32 })
+        mut_child = d.nodes[(mut_child - 1u32).to_u64()].next_sibling
+    }
+    out
+}
+
+/// The number of direct children of a node.
+pub fn Document.child_count(d: Document, id: NodeId) -> u64 {
+    let count: u64 = 0u64
+    let c: u32 = d.nodes[id.idx.to_u64()].first_child
+    while c != 0u32 {
+        count += 1u64
+        c = d.nodes[(c - 1u32).to_u64()].next_sibling
+    }
+    count
+}
+
+/// The `index`-th direct child of a node, in document order.
+pub fn Document.child_at(d: Document, id: NodeId, index: u64) -> Option<NodeId> {
+    let mut_i: u64 = 0u64
+    let mut_c: u32 = d.nodes[id.idx.to_u64()].first_child
+    while mut_c != 0u32 {
+        if mut_i == index {
+            return .Some(NodeId { idx: mut_c - 1u32 })
+        }
+        mut_i += 1u64
+        mut_c = d.nodes[(mut_c - 1u32).to_u64()].next_sibling
+    }
+    .None
+}
+
+pub fn Document.attr_count(d: Document, id: NodeId) -> u64 {
+    d.nodes[id.idx.to_u64()].attr_len.to_u64()
+}
+
+pub fn Document.attr_at(d: Document, id: NodeId, index: u64) -> Option<Attr> {
+    let n = d.nodes[id.idx.to_u64()]
+    if index >= n.attr_len.to_u64() { return .None }
+    let a = d.attrs[n.attr_start.to_u64() + index]
+    .Some(Attr { local: a.local.clone(), prefix: a.prefix.clone(), uri: a.uri.clone(), value: a.value.clone() })
+}
+
+/// Value of the first attribute whose local name is `local`, in any
+/// namespace. Use [[Document.attr_ns]] for an exact namespace match.
+pub fn Document.attr(d: Document, id: NodeId, local: str) -> Option<str> {
+    let n = d.nodes[id.idx.to_u64()]
+    let i: u64 = 0u64
+    while i < n.attr_len.to_u64() {
+        let a = d.attrs[n.attr_start.to_u64() + i]
+        if a.local == local {
+            return .Some(a.value.clone())
+        }
+        i += 1u64
+    }
+    .None
+}
+
+/// Value of the attribute with the exact namespace URI and local name.
+pub fn Document.attr_ns(d: Document, id: NodeId, uri: str, local: str) -> Option<str> {
+    let n = d.nodes[id.idx.to_u64()]
+    let i: u64 = 0u64
+    while i < n.attr_len.to_u64() {
+        let a = d.attrs[n.attr_start.to_u64() + i]
+        if a.uri == uri && a.local == local {
+            return .Some(a.value.clone())
+        }
+        i += 1u64
+    }
+    .None
+}
+
+/// Every element node whose local name is `local`, in document order.
+pub fn Document.find(d: Document, local: str) -> Vec<NodeId> {
+    let out: Vec<NodeId> = []
+    let i: u64 = 0u64
+    while i < d.nodes.len() {
+        let n = d.nodes[i]
+        if n.kind == .Element && n.local == local {
+            out.push(NodeId { idx: i.to_u32() })
+        }
+        i += 1u64
+    }
+    out
+}
+
+/// Every element node in document order.
+pub fn Document.elements(d: Document) -> Vec<NodeId> {
+    let out: Vec<NodeId> = []
+    let i: u64 = 0u64
+    while i < d.nodes.len() {
+        if d.nodes[i].kind == .Element {
+            out.push(NodeId { idx: i.to_u32() })
+        }
+        i += 1u64
+    }
+    out
+}
+
+/// The source position of a node.
+pub fn Document.position(d: Document, id: NodeId) -> Position {
+    let offset: u64 = d.nodes[id.idx.to_u64()].offset
+    let line: u64 = 1u64
+    let col: u64 = 1u64
+    // Find the last line start <= offset.
+    let starts_len: u64 = d.line_starts.len()
+    let mut_i: u64 = starts_len
+    while mut_i > 0u64 {
+        mut_i -= 1u64
+        if d.line_starts[mut_i] <= offset {
+            line = mut_i + 1u64
+            let from: u64 = d.line_starts[mut_i]
+            let b: [u8] = d.source
+            let k: u64 = from
+            let lim: u64 = if offset > b.len { b.len } else { offset }
+            while k < lim {
+                if (b[k] & 0xC0u8) != 0x80u8 {
+                    col += 1u64
+                }
+                k += 1u64
+            }
+            return Position { offset, line, column: col }
+        }
+    }
+    Position { offset, line, column: col }
+}

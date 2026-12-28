@@ -1,0 +1,48 @@
+/// Parser limits, external-entity policy, and writer options.
+namespace sangue.xml
+
+/// What to do when the document references an external parsed entity or an
+/// external DTD subset. The library itself never performs I/O.
+@repr(u8)
+@derive(Copy, Eq, Show)
+pub enum ExternalEntities {
+    /// Recognize the reference, do not read it, and expose it as a
+    /// `SkippedEntity` node (XML 1.0 §4.4.3). This is the default.
+    Notify
+    /// Reject any external entity or external DTD subset reference.
+    Forbid
+}
+
+/// Structural and expansion limits. All limits fail with a normal `Error`.
+@derive(Copy)
+pub struct Options {
+    pub max_input_bytes: u32 = 268_435_456
+    pub max_depth: u32 = 1024
+    pub max_nodes: u32 = 1_000_000
+    pub max_attributes_per_element: u32 = 1024
+    pub max_name_bytes: u32 = 8_192
+    pub max_token_bytes: u32 =16_777_216
+    pub max_entity_depth: u32 = 32
+    pub max_entity_declarations: u32 = 4_096
+    pub entity_activation_bytes: u32 = 8_388_608
+    pub entity_max_amplification: u32 = 100
+    pub max_entity_expansion_bytes: u32 = 67_108_864
+    pub external_entities: ExternalEntities = ExternalEntities.Notify
+}
+
+/// The default limits.
+pub fn Options.default() -> Options {
+    Options {}
+}
+
+/// Serializer options.
+@derive(Copy)
+pub struct WriteOptions {
+    /// Emit `<?xml version="1.0"?>` before the document.
+    pub declaration: bool = false
+}
+
+/// The default serializer options.
+pub fn WriteOptions.default() -> WriteOptions {
+    WriteOptions {}
+}

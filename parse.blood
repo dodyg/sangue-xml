@@ -1,0 +1,2382 @@
+/// XML 1.0 non-validating parser: prolog, elements, attributes, namespaces,
+/// character data, references, CDATA, comments, processing instructions, and
+/// well-formedness checks. DTD declarations live in dtd.blood.
+namespace sangue.xml
+
+priv const XML_NS: str = "http://www.w3.org/XML/1998/namespace"
+priv const XMLNS_NS: str = "http://www.w3.org/2000/xmlns/"
+
+@repr(u8)
+@derive(Copy, Eq)
+priv enum FrameKind { Document, Entity, ParameterEntity }
+
+priv struct Frame {
+    data: str,
+    pos: u64,
+    kind: FrameKind,
+    elem_depth: u64,
+    entity_idx: u32,
+    site_offset: u64,
+}
+
+priv struct ElemFrame {
+    prefix: str,
+    local: str,
+    uri: str,
+    node_idx: u32,
+    frame_depth: u64,
+    ns_save_len: u64,
+    last_child: u32,
+}
+
+priv struct NsSave {
+    prefix: str,
+    had_old: bool,
+    old_uri: str,
+}
+
+priv struct RawAttr {
+    name: str,
+    value: str,
+    offset: u64,
+}
+
+priv struct Parser {
+    opts: Options,
+    encoding: u8,
+    input_len: u64,
+    line_starts: Vec<u64>,
+    frames: Vec<Frame>,
+    nodes: Vec<NodeRec>,
+    attrs: Vec<Attr>,
+    elems: Vec<ElemFrame>,
+    ns: std.SecureMap<str, str>,
+    ns_saves: Vec<NsSave>,
+    entities: Vec<EntityDecl>,
+    entity_map: std.SecureMap<str, u32>,
+    elem_decls: Vec<ElemDecls>,
+    elem_map: std.SecureMap<str, u32>,
+    active: Vec<u32>,
+    expanded_bytes: u64,
+    saw_external_subset: bool,
+    saw_unread_pe: bool,
+    standalone: u8,
+    stop_decls: bool,
+    saw_pe_ref: bool,
+    seen_doctype: bool,
+    last_top: u32,
+}
+
+/// Fixed SipHash key for the parser's bounded, untrusted-key maps.
+priv fn hkey() -> std.crypto.SipKey {
+    std.crypto.SipKey.from_bytes([
+        0x73u8, 0x61u8, 0x6Eu8, 0x67u8, 0x75u8, 0x65u8, 0x2Du8, 0x78u8,
+        0x6Du8, 0x6Cu8, 0x2Du8, 0x68u8, 0x6Bu8, 0x65u8, 0x79u8, 0x21u8,
+    ])
+}
+
+priv fn Parser.new(move norm: Normalized, opts: Options) -> Parser {
+    let text: str = norm.text
+    let starts: Vec<u64> = norm.line_starts
+    let encoding: u8 = norm.encoding
+    let frames: Vec<Frame> = [Frame {
+        data: text,
+        pos: 0u64,
+        kind: .Document,
+        elem_depth: 0u64,
+        entity_idx: 0u32,
+        site_offset: 0u64,
+    }]
+    let ns: std.SecureMap<str, str> = std.SecureMap.with_key(hkey())
+    let entity_map: std.SecureMap<str, u32> = std.SecureMap.with_key(hkey())
+    let elem_map: std.SecureMap<str, u32> = std.SecureMap.with_key(hkey())
+    let p = Parser {
+        opts,
+        encoding,
+        input_len: frames[0].data.len(),
+        line_starts: starts,
+        frames,
+        nodes: [],
+        attrs: [],
+        elems: [],
+        ns,
+        ns_saves: [],
+        entities: [],
+        entity_map,
+        elem_decls: [],
+        elem_map,
+        active: [],
+        expanded_bytes: 0u64,
+        saw_external_subset: false,
+        saw_unread_pe: false,
+        standalone: 0u8,
+        stop_decls: false,
+        saw_pe_ref: false,
+        seen_doctype: false,
+        last_top: 0u32,
+    }
+    p
+}
+
+// ---------- input frames ----------
+
+priv fn Parser.top(p: Parser) -> u64 {
+    p.frames.len() - 1u64
+}
+
+priv fn Parser.frame_len(p: Parser) -> u64 {
+    let k: u64 = p.frames.len() - 1u64
+    let d: [u8] = p.frames[k].data
+    d.len
+}
+
+priv fn Parser.frame_pos(p: Parser) -> u64 {
+    p.frames[p.frames.len() - 1u64].pos
+}
+
+priv fn Parser.set_pos(mut p: Parser, pos: u64) {
+    let k: u64 = p.frames.len() - 1u64
+    p.frames[k].pos = pos
+}
+
+priv fn Parser.frame_byte(p: Parser, i: u64) -> u8 {
+    let k: u64 = p.frames.len() - 1u64
+    let d: [u8] = p.frames[k].data
+    d[i]
+}
+
+priv fn Parser.peek(p: Parser) -> Option<u8> {
+    let k: u64 = p.frames.len() - 1u64
+    let f = p.frames[k]
+    let d: [u8] = f.data
+    if f.pos >= d.len { return .None }
+    .Some(d[f.pos])
+}
+
+priv fn Parser.peek_n(p: Parser, off: u64) -> Option<u8> {
+    let k: u64 = p.frames.len() - 1u64
+    let f = p.frames[k]
+    let d: [u8] = f.data
+    let i: u64 = f.pos + off
+    if i >= d.len { return .None }
+    .Some(d[i])
+}
+
+priv fn Parser.at_frame_end(p: Parser) -> bool {
+    let k: u64 = p.frames.len() - 1u64
+    p.frames[k].pos >= p.frames[k].data.len()
+}
+
+priv fn Parser.advance(mut p: Parser) {
+    let k: u64 = p.frames.len() - 1u64
+    p.frames[k].pos += 1u64
+}
+
+priv fn Parser.looking_at(p: Parser, lit: str) -> bool {
+    let k: u64 = p.frames.len() - 1u64
+    let f = p.frames[k]
+    let d: [u8] = f.data
+    let w: [u8] = lit
+    if f.pos + w.len > d.len { return false }
+    let i: u64 = 0u64
+    while i < w.len {
+        if d[f.pos + i] != w[i] { return false }
+        i += 1u64
+    }
+    true
+}
+
+priv fn Parser.abs_here(p: Parser) -> u64 {
+    let k: u64 = p.frames.len() - 1u64
+    if p.frames[k].kind == .Document { p.frames[k].pos } else { p.frames[k].site_offset }
+}
+
+priv fn Parser.abs_at(p: Parser, local: u64) -> u64 {
+    let k: u64 = p.frames.len() - 1u64
+    if p.frames[k].kind == .Document { local } else { p.frames[k].site_offset }
+}
+
+@cold
+priv fn Parser.err(p: Parser, code: ErrorCode, move message: str) -> Error {
+    let off: u64 = p.abs_here()
+    error_in_text(p.frames[0].data, off, code, message)
+}
+
+@cold
+priv fn Parser.err_at_offset(p: Parser, offset: u64, code: ErrorCode, move message: str) -> Error {
+    error_in_text(p.frames[0].data, offset, code, message)
+}
+
+@cold
+priv fn Parser.err_at_local(p: Parser, local: u64, code: ErrorCode, move message: str) -> Error {
+    let off: u64 = p.abs_at(local)
+    error_in_text(p.frames[0].data, off, code, message)
+}
+
+priv fn Parser.skip_s(mut p: Parser) -> bool {
+    let k: u64 = p.frames.len() - 1u64
+    let f = p.frames[k]
+    let d: [u8] = f.data
+    let i: u64 = f.pos
+    let n: u64 = d.len
+    while i < n {
+        let c: u8 = d[i]
+        if c == 0x20u8 || c == 0x9u8 || c == 0x0Au8 || c == 0x0Du8 {
+            i += 1u64
+            continue
+        }
+        break
+    }
+    let moved: bool = i != f.pos
+    p.frames[k].pos = i
+    moved
+}
+
+priv fn Parser.expect_byte(mut p: Parser, c: u8, code: ErrorCode, move message: str) fails { Error } {
+    let got: Option<u8> = p.peek()
+    if got is .Some(actual) && actual == c {
+        p.advance()
+        return
+    }
+    fail p.err(code, message)
+}
+
+/// Creates an owned copy of `b[from..to]` (known to be valid UTF-8).
+priv fn utf8_copy(b: [u8], from: u64, to: u64) -> str fails { Error } {
+    let part: [u8] = b[from..to]
+    try {
+        std.text.from_utf8_slice(part)?
+    } catch {
+        std.Malformed { .. } => fail error_at(0u64, 1u64, 1u64, .InvalidEncoding, "internal UTF-8 invariant failed")
+    }
+}
+
+// ---------- frames, entities, expansion budget ----------
+
+priv fn Parser.charge_expansion(mut p: Parser, added: u64) fails { Error } {
+    p.expanded_bytes = p.expanded_bytes.saturating_add(added)
+    if p.expanded_bytes > p.opts.max_entity_expansion_bytes.to_u64() {
+        fail p.err(.EntityBudgetExceeded, "entity expansion exceeds the configured byte limit")
+    }
+    let activation: u64 = p.opts.entity_activation_bytes.to_u64()
+    if p.expanded_bytes > activation {
+        let allowed: u64 = p.opts.entity_max_amplification.to_u64().saturating_mul(p.input_len)
+        if p.expanded_bytes > allowed {
+            fail p.err(.EntityBudgetExceeded, "entity expansion amplification exceeds the configured limit")
+        }
+    }
+}
+
+priv fn Parser.push_entity_frame(mut p: Parser, entity_idx: u32, site: u64) fails { Error } {
+    let kind: u8 = p.entities[entity_idx.to_u64()].kind
+    if kind != ENT_INTERNAL {
+        fail p.err_at_offset(site, .ExternalEntityInAttribute, "entity is not an internal parsed entity")
+    }
+    let value: str = p.entities[entity_idx.to_u64()].value.clone()
+    // Recursion check over the active expansion frames.
+    let i: u64 = 1u64
+    while i < p.frames.len() {
+        if p.frames[i].entity_idx == entity_idx {
+            fail p.err_at_offset(site, .RecursiveEntity, "recursive entity reference")
+        }
+        i += 1u64
+    }
+    // Expansion depth check.
+    let depth: u64 = p.frames.len() - 1u64
+    if depth >= p.opts.max_entity_depth.to_u64() {
+        fail p.err_at_offset(site, .LimitExceeded { limit: .EntityDepth }, "entity expansion depth limit exceeded")
+    }
+    p.charge_expansion(value.len())?
+    p.active.push(entity_idx)
+    p.frames.push(Frame {
+        data: value,
+        pos: 0u64,
+        kind: .Entity,
+        elem_depth: p.elems.len(),
+        entity_idx,
+        site_offset: site,
+    })
+}
+
+priv fn Parser.pop_frame(mut p: Parser) {
+    let k: u64 = p.frames.len() - 1u64
+    let eidx: u32 = p.frames[k].entity_idx
+    p.frames.truncate(k)
+    if eidx != 0u32 && p.active.len() > 0u64 {
+        p.active.truncate(p.active.len() - 1u64)
+    }
+}
+
+// ---------- namespaces ----------
+
+priv fn Parser.bind_ns(mut p: Parser, prefix: str, uri: Option<str>) {
+    let old: Option<str> = p.ns.get_cloned_str(prefix)
+    let had: bool = old is .Some(_)
+    let old_uri: str = ""
+    if old is .Some(o) {
+        old_uri = o
+    }
+    p.ns_saves.push(NsSave { prefix: prefix.clone(), had_old: had, old_uri })
+    if uri is .Some(u) {
+        let uo: str = u.clone()
+        let k: str = prefix.clone()
+        p.ns.insert(move k, move uo)
+    } else {
+        let _ = p.ns.remove(prefix)
+    }
+}
+
+priv fn Parser.restore_ns(mut p: Parser, target_len: u64) {
+    while p.ns_saves.len() > target_len {
+        let last: u64 = p.ns_saves.len() - 1u64
+        let prefix: str = p.ns_saves[last].prefix.clone()
+        let had: bool = p.ns_saves[last].had_old
+        let old_uri: str = p.ns_saves[last].old_uri.clone()
+        p.ns_saves.truncate(last)
+        if had {
+            p.ns.insert(move prefix, move old_uri)
+        } else {
+            let _ = p.ns.remove(prefix)
+        }
+    }
+}
+
+priv fn Parser.resolve_prefix(p: Parser, prefix: str, at: u64) -> str fails { Error } {
+    if prefix == "" {
+        let d: Option<str> = p.ns.get_cloned_str("")
+        if d is .Some(u) { return u }
+        return ""
+    }
+    if prefix == "xml" { return XML_NS.clone() }
+    if prefix == "xmlns" {
+        fail p.err_at_offset(at, .ReservedPrefix, "the 'xmlns' prefix cannot be used as a name prefix")
+    }
+    let found: Option<str> = p.ns.get_cloned_str(prefix)
+    if found is .Some(u) { return u }
+    fail p.err_at_offset(at, .UndeclaredPrefix, "namespace prefix is not declared")
+}
+
+priv fn starts_with_xmlns_colon(name: str) -> bool {
+    let b: [u8] = name
+    if b.len < 6u64 { return false }
+    b[0] == 'x' && b[1] == 'm' && b[2] == 'l' && b[3] == 'n' && b[4] == 's' && b[5] == ':'
+}
+
+// ---------- node construction ----------
+
+priv fn Parser.add_node(mut p: Parser, kind: NodeKind, local: str, prefix: str, uri: str, value: str, offset: u64) -> u32 fails { Error } {
+    let count: u64 = p.nodes.len()
+    if count >= p.opts.max_nodes.to_u64() {
+        fail p.err_at_offset(offset, .LimitExceeded { limit: .Nodes }, "too many nodes")
+    }
+    let idx: u32 = count.to_u32()
+    let parent_link: u32 = 0u32
+    if p.elems.len() > 0u64 {
+        parent_link = p.elems[p.elems.len() - 1u64].node_idx + 1u32
+    }
+    p.nodes.push(NodeRec {
+        kind,
+        local: local.clone(),
+        prefix: prefix.clone(),
+        uri: uri.clone(),
+        value: value.clone(),
+        attr_start: p.attrs.len().to_u32(),
+        attr_len: 0u32,
+        first_child: 0u32,
+        next_sibling: 0u32,
+        parent: parent_link,
+        offset,
+    })
+    if parent_link == 0u32 {
+        if p.last_top != 0u32 {
+            p.nodes[(p.last_top - 1u32).to_u64()].next_sibling = idx + 1u32
+        }
+        p.last_top = idx + 1u32
+    } else {
+        let pi: u64 = (parent_link - 1u32).to_u64()
+        let last: u64 = p.elems.len() - 1u64
+        if p.nodes[pi].first_child == 0u32 {
+            p.nodes[pi].first_child = idx + 1u32
+        } else {
+            let lc: u32 = p.elems[last].last_child
+            p.nodes[(lc - 1u32).to_u64()].next_sibling = idx + 1u32
+        }
+        p.elems[last].last_child = idx + 1u32
+    }
+    idx
+}
+
+priv fn Parser.flush_text(mut p: Parser, mut text: str) fails { Error } {
+    if text.len() == 0u64 { return }
+    let off: u64 = p.abs_here()
+    let v: view str = text[0..text.len()]
+    let owned: str = v.to_owned()
+    p.add_node(.Text, "", "", "", owned, off)?
+    text.clear()
+}
+
+// ---------- token helpers ----------
+
+/// Reads an XML `Name` from the current frame and advances past it.
+priv fn Parser.read_name(mut p: Parser) -> str fails { Error } {
+    let k: u64 = p.frames.len() - 1u64
+    let f = p.frames[k]
+    let d: [u8] = f.data
+    let n: u64 = d.len
+    let start: u64 = f.pos
+    let end: u64 = scan_name_bytes(d, start, n)
+    if end == start {
+        fail p.err(.InvalidName, "expected an XML name")
+    }
+    if end - start > p.opts.max_name_bytes.to_u64() {
+        fail p.err_at_local(start, .LimitExceeded { limit: .NameBytes }, "name is longer than max_name_bytes")
+    }
+    let name: str = utf8_copy(d, start, end)?
+    p.frames[k].pos = end
+    name
+}
+
+priv struct RefParse {
+    kind: u8, // 1 = character reference, 2 = entity reference
+    ch: u32,
+    name: str,
+    next: u64,
+}
+
+priv fn is_digit_ascii(c: u8) -> bool {
+    c >= '0' && c <= '9'
+}
+
+priv fn hex_val(c: u8) -> u32 {
+    if c >= '0' && c <= '9' { return (c - '0').to_u32() }
+    if c >= 'a' && c <= 'f' { return (c - 'a').to_u32() + 10u32 }
+    if c >= 'A' && c <= 'F' { return (c - 'A').to_u32() + 10u32 }
+    0u32
+}
+
+/// Parses `&...;` in `b` at `start`, returning the reference without
+/// consuming state. `at` is the document offset used for error positions.
+priv fn Parser.parse_ref_bytes(p: Parser, b: [u8], start: u64, limit: u64, at: u64) -> RefParse fails { Error } {
+    if start >= limit || b[start] != '&' {
+        fail p.err_at_offset(at, .InvalidReference, "expected a reference")
+    }
+    let i: u64 = start + 1u64
+    if i < limit && b[i] == '#' {
+        i += 1u64
+        let value: u32 = 0u32
+        let digits: u32 = 0u32
+        if i < limit && b[i] == 'x' {
+            i += 1u64
+            while i < limit && ((b[i] >= '0' && b[i] <= '9') || (b[i] >= 'a' && b[i] <= 'f') || (b[i] >= 'A' && b[i] <= 'F')) {
+                let d: u32 = hex_val(b[i])
+                if value <= 0x10FFFFu32 {
+                    let next: u32 = value * 16u32 + d
+                    if next > 0x10FFFFu32 { value = 0x110000u32 } else { value = next }
+                }
+                digits += 1u32
+                i += 1u64
+            }
+        } else {
+            while i < limit && is_digit_ascii(b[i]) {
+                let d: u32 = (b[i] - '0').to_u32()
+                if value <= 0x10FFFFu32 {
+                    let next: u32 = value * 10u32 + d
+                    if next > 0x10FFFFu32 { value = 0x110000u32 } else { value = next }
+                }
+                digits += 1u32
+                i += 1u64
+            }
+        }
+        if digits == 0u32 {
+            fail p.err_at_offset(at, .InvalidReference, "malformed character reference")
+        }
+        if i >= limit || b[i] != ';' {
+            fail p.err_at_offset(at, .InvalidReference, "character reference must end with ';'")
+        }
+        if !is_xml_char(value) {
+            fail p.err_at_offset(at, .InvalidChar, "character reference is not an XML 1.0 Char")
+        }
+        return RefParse { kind: 1u8, ch: value, name: "", next: i + 1u64 }
+    }
+    let end: u64 = scan_name_bytes(b, i, limit)
+    if end == i {
+        fail p.err_at_offset(at, .InvalidReference, "malformed entity reference")
+    }
+    if end >= limit || b[end] != ';' {
+        fail p.err_at_offset(at, .InvalidReference, "entity reference must end with ';'")
+    }
+    let name: str = utf8_copy(b, i, end)?
+    if has_colon(name) {
+        fail p.err_at_offset(at, .InvalidNamespace, "entity names must not contain a colon in a namespace-well-formed document")
+    }
+    RefParse { kind: 2u8, ch: 0u32, name, next: end + 1u64 }
+}
+
+// ---------- comments, PIs, CDATA, XML declaration ----------
+
+priv fn Parser.parse_comment(mut p: Parser) -> (str, u64) fails { Error } {
+    let off: u64 = p.abs_here()
+    p.advance()
+    p.advance()
+    p.advance()
+    p.advance()
+    let k: u64 = p.frames.len() - 1u64
+    let f = p.frames[k]
+    let d: [u8] = f.data
+    let n: u64 = d.len
+    let start: u64 = f.pos
+    let i: u64 = start
+    while true {
+        if i >= n {
+            fail p.err_at_local(start, .MalformedComment, "unterminated comment")
+        }
+        if d[i] == '-' && i + 1u64 < n && d[i + 1u64] == '-' {
+            if i + 2u64 < n && d[i + 2u64] == '>' {
+                let body: str = utf8_copy(d, start, i)?
+                if body.len() > p.opts.max_token_bytes.to_u64() {
+                    fail p.err_at_local(start, .LimitExceeded { limit: .TokenBytes }, "comment is longer than max_token_bytes")
+                }
+                p.frames[k].pos = i + 3u64
+                return (body, off)
+            }
+            fail p.err_at_local(i, .MalformedComment, "'--' is not allowed inside a comment")
+        }
+        if i - start > p.opts.max_token_bytes.to_u64() {
+            fail p.err_at_local(start, .LimitExceeded { limit: .TokenBytes }, "comment is longer than max_token_bytes")
+        }
+        i += 1u64
+    }
+    ("", off)
+}
+
+priv fn Parser.parse_cdata(mut p: Parser) -> (str, u64) fails { Error } {
+    let off: u64 = p.abs_here()
+    let m: u64 = 9u64
+    let i: u64 = 0u64
+    while i < m {
+        p.advance()
+        i += 1u64
+    }
+    let k: u64 = p.frames.len() - 1u64
+    let f = p.frames[k]
+    let d: [u8] = f.data
+    let n: u64 = d.len
+    let start: u64 = f.pos
+    let j: u64 = start
+    while j + 2u64 < n {
+        if d[j] == ']' && d[j + 1u64] == ']' && d[j + 2u64] == '>' {
+            let body: str = utf8_copy(d, start, j)?
+            if body.len() > p.opts.max_token_bytes.to_u64() {
+                fail p.err_at_local(start, .LimitExceeded { limit: .TokenBytes }, "CDATA section is longer than max_token_bytes")
+            }
+            p.frames[k].pos = j + 3u64
+            return (body, off)
+        }
+        if j - start > p.opts.max_token_bytes.to_u64() {
+            fail p.err_at_local(start, .LimitExceeded { limit: .TokenBytes }, "CDATA section is longer than max_token_bytes")
+        }
+        j += 1u64
+    }
+    fail p.err_at_local(start, .MalformedCdata, "unterminated CDATA section")
+    ("", off)
+}
+
+/// Parses a processing instruction (not the XML declaration). Returns
+/// `(target, data, offset)`.
+priv fn Parser.parse_pi(mut p: Parser) -> (str, str, u64) fails { Error } {
+    let off: u64 = p.abs_here()
+    p.advance()
+    p.advance()
+    let target: str = p.read_name()?
+    if eq_ascii_ci(target, "xml") {
+        fail p.err_at_offset(off, .MalformedPi, "processing instruction target 'xml' is reserved")
+    }
+    if has_colon(target) {
+        fail p.err_at_offset(off, .InvalidNamespace, "processing instruction targets must not contain a colon in a namespace-well-formed document")
+    }
+    let data: str = ""
+    if p.looking_at("?>") {
+        p.advance()
+        p.advance()
+        return (target, data, off)
+    }
+    let had_s: bool = p.skip_s()
+    if !had_s {
+        fail p.err_at_offset(off, .MalformedPi, "processing instruction needs whitespace before its data or '?>'")
+    }
+    let k: u64 = p.frames.len() - 1u64
+    let f = p.frames[k]
+    let d: [u8] = f.data
+    let n: u64 = d.len
+    let start: u64 = f.pos
+    let i: u64 = start
+    while i + 1u64 < n {
+        if d[i] == '?' && d[i + 1u64] == '>' {
+            let body: str = utf8_copy(d, start, i)?
+            if body.len() > p.opts.max_token_bytes.to_u64() {
+                fail p.err_at_local(start, .LimitExceeded { limit: .TokenBytes }, "PI data is longer than max_token_bytes")
+            }
+            p.frames[k].pos = i + 2u64
+            return (target, body, off)
+        }
+        i += 1u64
+    }
+    fail p.err_at_offset(off, .MalformedPi, "unterminated processing instruction")
+    ("", "", off)
+}
+
+/// Parses the XML declaration at offset 0 and advances past it.
+priv fn Parser.parse_xml_decl(mut p: Parser) fails { Error } {
+    let off: u64 = p.abs_here()
+    // "<?xml"
+    let mut_i: u64 = 0u64
+    while mut_i < 5u64 {
+        p.advance()
+        mut_i += 1u64
+    }
+    let had_s: bool = p.skip_s()
+    if !had_s { fail p.err(.InvalidDecl, "XML declaration needs whitespace after '<?xml'") }
+    let version: str = p.parse_decl_attr_value("version")?
+    if version.len() < 3u64 || version.byte(0) != '1' || version.byte(1) != '.' {
+        fail p.err_at_offset(off, .UnsupportedVersion, "unsupported XML version")
+    }
+    let di: u64 = 2u64
+    while di < version.len() {
+        if !is_digit_ascii(version.byte(di)) {
+            fail p.err_at_offset(off, .UnsupportedVersion, "malformed XML version number")
+        }
+        di += 1u64
+    }
+    let mut_had_s: bool = p.skip_s()
+    if mut_had_s && (p.looking_at("encoding") && p.is_attr_name_end(8u64)) {
+        let enc: str = p.parse_decl_attr_value("encoding")?
+        let k: u8 = encoding_from_name(enc)
+        if k == 0u8 {
+            fail p.err_at_offset(off, .UnsupportedEncoding, "unsupported character encoding")
+        }
+        let ok: bool = k == p.encoding
+            || (k == ENC_UTF16 && (p.encoding == ENC_UTF16LE || p.encoding == ENC_UTF16BE))
+        if !ok {
+            fail p.err_at_offset(off, .InvalidEncoding, "encoding declaration does not match the byte stream")
+        }
+        mut_had_s = p.skip_s()
+    }
+    if mut_had_s && (p.looking_at("standalone") && p.is_attr_name_end(10u64)) {
+        let sd: str = p.parse_decl_attr_value("standalone")?
+        if sd == "yes" {
+            p.standalone = 1u8
+        } else if sd == "no" {
+            p.standalone = 2u8
+        } else {
+            fail p.err_at_offset(off, .InvalidDecl, "standalone must be 'yes' or 'no'")
+        }
+        p.skip_s()
+    }
+    if !p.looking_at("?>") {
+        fail p.err_at_offset(off, .InvalidDecl, "malformed XML declaration")
+    }
+    p.advance()
+    p.advance()
+}
+
+priv fn Parser.is_attr_name_end(p: Parser, name_len: u64) -> bool {
+    let c: Option<u8> = p.peek_n(name_len)
+    if c is .Some(b) {
+        return is_ascii_ws(b) || b == '=' || b == '?' || b == '>'
+    }
+    true
+}
+
+/// Parses `name = "value"` (or single quotes) in the XML declaration, with
+/// surrounding whitespace before the name already consumed.
+priv fn Parser.parse_decl_attr_value(mut p: Parser, name: str) -> str fails { Error } {
+    let off: u64 = p.abs_here()
+    if !p.looking_at(name) {
+        fail p.err_at_offset(off, .InvalidDecl, "expected 'version' pseudo-attribute")
+    }
+    let i: u64 = 0u64
+    let nl: u64 = name.len()
+    while i < nl {
+        p.advance()
+        i += 1u64
+    }
+    p.skip_s()
+    p.expect_byte('=', .InvalidDecl, "expected '=' in XML declaration")?
+    p.skip_s()
+    let q: Option<u8> = p.peek()
+    if q is .None {
+        fail p.err(.InvalidDecl, "unterminated XML declaration")
+    }
+    let quote: u8 = q ?? 0u8
+    if quote != '"' && quote != '\'' {
+        fail p.err(.InvalidDecl, "expected a quoted value in XML declaration")
+    }
+    p.advance()
+    let k: u64 = p.frames.len() - 1u64
+    let f = p.frames[k]
+    let d: [u8] = f.data
+    let n: u64 = d.len
+    let start: u64 = f.pos
+    let j: u64 = start
+    while j < n && d[j] != quote {
+        j += 1u64
+    }
+    if j >= n {
+        fail p.err_at_local(start, .InvalidDecl, "unterminated value in XML declaration")
+    }
+    let val: str = utf8_copy(d, start, j)?
+    p.frames[k].pos = j + 1u64
+    val
+}
+
+// ---------- attribute values ----------
+
+/// Reads the raw bytes of a quoted attribute value from the current frame,
+/// validating quoting and length. The returned string excludes the quotes.
+priv fn Parser.read_att_literal_raw(mut p: Parser) -> str fails { Error } {
+    let q: Option<u8> = p.peek()
+    if q is .None { fail p.err(.MalformedAttribute, "unterminated attribute value") }
+    let quote: u8 = q ?? 0u8
+    if quote != '"' && quote != '\'' {
+        fail p.err(.MalformedAttribute, "attribute value must be quoted")
+    }
+    p.advance()
+    let k: u64 = p.frames.len() - 1u64
+    let f = p.frames[k]
+    let d: [u8] = f.data
+    let n: u64 = d.len
+    let start: u64 = f.pos
+    let i: u64 = start
+    while i < n {
+        let c: u8 = d[i]
+        if c == quote {
+            if i - start > p.opts.max_token_bytes.to_u64() {
+                fail p.err_at_local(start, .LimitExceeded { limit: .TokenBytes }, "attribute value is longer than max_token_bytes")
+            }
+            let raw: str = utf8_copy(d, start, i)?
+            p.frames[k].pos = i + 1u64
+            return raw
+        }
+        if c == '<' {
+            fail p.err_at_local(i, .MalformedAttribute, "'<' is not allowed in an attribute value")
+        }
+        if i - start > p.opts.max_token_bytes.to_u64() {
+            fail p.err_at_local(start, .LimitExceeded { limit: .TokenBytes }, "attribute value is longer than max_token_bytes")
+        }
+        i += 1u64
+    }
+    fail p.err_at_local(start, .MalformedAttribute, "unterminated attribute value")
+    ""
+}
+
+/// Expands an internal entity's replacement text in attribute context
+/// (XML 1.0 §3.3.3 and §4.4.5).
+priv fn Parser.expand_att_entity(mut p: Parser, eidx: u32, depth: u32, mut out: str) fails { Error } {
+    let at: u64 = p.abs_here()
+    if depth > p.opts.max_entity_depth {
+        fail p.err_at_offset(at, .LimitExceeded { limit: .EntityDepth }, "entity expansion depth limit exceeded")
+    }
+    let kind: u8 = p.entities[eidx.to_u64()].kind
+    if kind == ENT_INTERNAL_PE || kind == ENT_EXTERNAL_PE {
+        fail p.err_at_offset(at, .ExternalEntityInAttribute, "parameter entity cannot appear in an attribute value")
+    }
+    if kind == ENT_EXTERNAL_PARSED || kind == ENT_EXTERNAL_PE {
+        fail p.err_at_offset(at, .ExternalEntityInAttribute, "external entity reference is not allowed in an attribute value")
+    }
+    if kind == ENT_UNPARSED {
+        fail p.err_at_offset(at, .UnparsedEntityReference, "unparsed entity reference is not allowed")
+    }
+    if kind != ENT_INTERNAL {
+        fail p.err_at_offset(at, .UndeclaredEntity, "entity is not an internal parsed entity")
+    }
+    let mut_i: u64 = 0u64
+    while mut_i < p.active.len() {
+        if p.active[mut_i] == eidx {
+            fail p.err_at_offset(at, .RecursiveEntity, "recursive entity reference")
+        }
+        mut_i += 1u64
+    }
+    let value: str = p.entities[eidx.to_u64()].value.clone()
+    p.charge_expansion(value.len())?
+    p.active.push(eidx)
+    let b: [u8] = value
+    let n: u64 = b.len
+    let i: u64 = 0u64
+    while i < n {
+        let c: u8 = b[i]
+        if c == 0x3Cu8 {
+            fail p.err_at_offset(at, .MalformedAttribute, "'<' from an entity replacement text is not allowed in an attribute value")
+        }
+        if c == 0x20u8 || c == 0x9u8 || c == 0xAu8 || c == 0xDu8 {
+            out.push_byte(0x20u8)
+            i += 1u64
+        } else if c == 0x26u8 {
+            let r: RefParse = p.parse_ref_bytes(b, i, n, at)?
+            i = r.next
+            if r.kind == 1u8 {
+                out.push_scalar(r.ch)
+            } else {
+                let child: Option<u32> = p.lookup_entity(r.name)
+                let child_idx: u32 = child ?? 0u32
+                if child is .None {
+                    fail p.err_at_offset(at, .UndeclaredEntity, "entity is not declared")
+                }
+                p.expand_att_entity(child_idx, depth + 1u32, mut out)?
+            }
+        } else {
+            let cp: u32 = scalar_at(b, i, n)
+            if cp == 0xFFFFFFFFu32 { fail p.err_at_offset(at, .InvalidEncoding, "invalid UTF-8 in entity value") }
+            out.push_scalar(cp)
+            i += text_width(c)
+        }
+        if out.len() > p.opts.max_token_bytes.to_u64() {
+            fail p.err_at_offset(at, .LimitExceeded { limit: .TokenBytes }, "attribute value is longer than max_token_bytes")
+        }
+    }
+    p.active.truncate(p.active.len() - 1u64)
+}
+
+/// Applies XML 1.0 §3.3.3 attribute-value normalization to a raw attribute
+/// literal, expanding references, then collapsing whitespace for non-CDATA
+/// declared types.
+priv fn Parser.normalize_att_raw(mut p: Parser, raw: str, non_cdata: bool) -> str fails { Error } {
+    let at: u64 = p.abs_here()
+    let b: [u8] = raw
+    let n: u64 = b.len
+    let out: str = std.text.with_capacity(n + 8u64)
+    let i: u64 = 0u64
+    while i < n {
+        let c: u8 = b[i]
+        if c == 0x3Cu8 {
+            fail p.err_at_offset(at, .MalformedAttribute, "'<' is not allowed in an attribute value")
+        }
+        if c == 0x20u8 || c == 0x9u8 || c == 0xAu8 || c == 0xDu8 {
+            out.push_byte(0x20u8)
+            i += 1u64
+        } else if c == 0x26u8 {
+            let r: RefParse = p.parse_ref_bytes(b, i, n, at)?
+            i = r.next
+            if r.kind == 1u8 {
+                out.push_scalar(r.ch)
+            } else {
+                let found: Option<u32> = p.lookup_entity(r.name)
+                if found is .None {
+                    fail p.err_at_offset(at, .UndeclaredEntity, "entity is not declared")
+                }
+                let eidx: u32 = found ?? 0u32
+                p.expand_att_entity(eidx, 1u32, mut out)?
+            }
+        } else {
+            let cp: u32 = scalar_at(b, i, n)
+            if cp == 0xFFFFFFFFu32 { fail p.err_at_offset(at, .InvalidEncoding, "invalid UTF-8 in attribute value") }
+            out.push_scalar(cp)
+            i += text_width(c)
+        }
+        if out.len() > p.opts.max_token_bytes.to_u64() {
+            fail p.err_at_offset(at, .LimitExceeded { limit: .TokenBytes }, "attribute value is longer than max_token_bytes")
+        }
+    }
+    if !non_cdata { return out }
+    // Collapse: trim leading/trailing space (#x20) and collapse runs to one.
+    let ob: [u8] = out
+    let res: str = std.text.with_capacity(out.len())
+    let started: bool = false
+    let pending_space: bool = false
+    let j: u64 = 0u64
+    while j < ob.len {
+        let c: u8 = ob[j]
+        if c == 0x20u8 {
+            if started { pending_space = true }
+            j += 1u64
+            continue
+        }
+        if pending_space {
+            res.push_byte(0x20u8)
+            pending_space = false
+        }
+        started = true
+        let cp: u32 = scalar_at(ob, j, ob.len)
+        res.push_scalar(cp)
+        j += text_width(c)
+    }
+    res
+}
+
+// ---------- duplicate attribute checks ----------
+
+priv fn Parser.dup_pair_hash(p: Parser, a: str, b: str) -> u64 {
+    let ab: [u8] = a
+    let bb: [u8] = b
+    let h1: u64 = hkey().hash24(ab)
+    let h2: u64 = hkey().hash24(bb)
+    h1.wrapping_mul(0x9E3779B97F4A7C15u64) ^ h2
+}
+
+/// Detects duplicate raw attribute names.
+priv fn Parser.check_dup_raw(p: Parser, attrs: Vec<RawAttr>) fails { Error } {
+    let n: u64 = attrs.len()
+    if n <= 1u64 { return }
+    if n <= 16u64 {
+        let i: u64 = 1u64
+        while i < n {
+            let j: u64 = 0u64
+            while j < i {
+                if attrs[i].name == attrs[j].name {
+                    fail p.err_at_offset(attrs[i].offset, .DuplicateAttribute, "duplicate attribute")
+                }
+                j += 1u64
+            }
+            i += 1u64
+        }
+        return
+    }
+    let keys: Vec<u64> = []
+    let i: u64 = 0u64
+    while i < n {
+        let hb: [u8] = attrs[i].name
+        let h: u64 = hkey().hash24(hb)
+        keys.push(((h & 0xFFFF_FFFFu64) << 32u64) | (i + 1u64))
+        i += 1u64
+    }
+    keys.sort_u64()
+    let k: u64 = 1u64
+    while k < keys.len() {
+        if (keys[k] >> 32u64) == (keys[k - 1u64] >> 32u64) {
+            let ia: u64 = (keys[k] & 0xFFFF_FFFFu64) - 1u64
+            let ib: u64 = (keys[k - 1u64] & 0xFFFF_FFFFu64) - 1u64
+            if attrs[ia].name == attrs[ib].name {
+                fail p.err_at_offset(attrs[ia].offset, .DuplicateAttribute, "duplicate attribute")
+            }
+        }
+        k += 1u64
+    }
+}
+
+/// Detects duplicate expanded attribute names (same namespace URI and local
+/// name), which Namespaces in XML forbids even under different prefixes.
+priv fn Parser.check_dup_expanded(p: Parser, attrs: Vec<Attr>, offsets: Vec<u64>) fails { Error } {
+    let n: u64 = attrs.len()
+    if n <= 1u64 { return }
+    if n <= 16u64 {
+        let i: u64 = 1u64
+        while i < n {
+            let j: u64 = 0u64
+            while j < i {
+                if attrs[i].local == attrs[j].local && attrs[i].uri == attrs[j].uri {
+                    fail p.err_at_offset(offsets[i], .DuplicateExpandedAttribute, "duplicate attribute expanded name")
+                }
+                j += 1u64
+            }
+            i += 1u64
+        }
+        return
+    }
+    let keys: Vec<u64> = []
+    let i: u64 = 0u64
+    while i < n {
+        let h: u64 = p.dup_pair_hash(attrs[i].uri, attrs[i].local)
+        keys.push(((h & 0xFFFF_FFFFu64) << 32u64) | (i + 1u64))
+        i += 1u64
+    }
+    keys.sort_u64()
+    let k: u64 = 1u64
+    while k < keys.len() {
+        if (keys[k] >> 32u64) == (keys[k - 1u64] >> 32u64) {
+            let ia: u64 = (keys[k] & 0xFFFF_FFFFu64) - 1u64
+            let ib: u64 = (keys[k - 1u64] & 0xFFFF_FFFFu64) - 1u64
+            if attrs[ia].local == attrs[ib].local && attrs[ia].uri == attrs[ib].uri {
+                fail p.err_at_offset(offsets[ia], .DuplicateExpandedAttribute, "duplicate attribute expanded name")
+            }
+        }
+        k += 1u64
+    }
+}
+
+// ---------- start and end tags ----------
+
+priv fn Parser.parse_start_tag(mut p: Parser) fails { Error } {
+    let off: u64 = p.abs_here()
+    p.advance()
+    let elem_raw: str = p.read_name()?
+    let raw_attrs: Vec<RawAttr> = []
+    let empty: bool = false
+    loop {
+        let had_s: bool = p.skip_s()
+        let c: u8 = p.peek() ?? 0u8
+        if c == '>' {
+            p.advance()
+            break
+        }
+        if c == '/' {
+            if (p.peek_n(1u64) ?? 0u8) == '>' {
+                p.advance()
+                p.advance()
+                empty = true
+                break
+            }
+            fail p.err(.MalformedTag, "expected '>' after '/' in empty-element tag")
+        }
+        if !had_s {
+            fail p.err(.MalformedTag, "missing whitespace before attribute")
+        }
+        if raw_attrs.len() >= p.opts.max_attributes_per_element.to_u64() {
+            fail p.err(.LimitExceeded { limit: .Attributes }, "too many attributes on an element")
+        }
+        let attr_off: u64 = p.abs_here()
+        let aname: str = p.read_name()?
+        p.skip_s()
+        p.expect_byte('=', .MalformedAttribute, "expected '=' after attribute name")?
+        p.skip_s()
+        let raw_val: str = p.read_att_literal_raw()?
+        let non_cdata: bool = p.decl_is_non_cdata(elem_raw, aname)
+        let val: str = p.normalize_att_raw(raw_val, non_cdata)?
+        raw_attrs.push(RawAttr { name: aname, value: val, offset: attr_off })
+    }
+    p.check_dup_raw(raw_attrs)?
+    p.apply_defaults(elem_raw, mut raw_attrs)?
+    // Namespace declarations apply to the whole element, regardless of position.
+    let save_len: u64 = p.ns_saves.len()
+    let i: u64 = 0u64
+    while i < raw_attrs.len() {
+        let an: str = raw_attrs[i].name.clone()
+        let av: str = raw_attrs[i].value.clone()
+        let ao: u64 = raw_attrs[i].offset
+        if an == "xmlns" {
+            if av == XML_NS || av == XMLNS_NS {
+                fail p.err_at_offset(ao, .InvalidNamespace, "reserved namespace name cannot be the default namespace")
+            }
+            if av == "" {
+                p.bind_ns("", .None)
+            } else {
+                p.bind_ns("", .Some(av))
+            }
+        } else if starts_with_xmlns_colon(an) {
+            let pv: view str = an[6u64..an.len()]
+            let prefix: str = pv.to_owned()
+            if !is_valid_ncname(prefix) {
+                fail p.err_at_offset(ao, .InvalidNamespace, "invalid namespace prefix in declaration")
+            }
+            if prefix == "xmlns" {
+                fail p.err_at_offset(ao, .ReservedPrefix, "the 'xmlns' prefix cannot be declared")
+            }
+            if prefix == "xml" {
+                if av != XML_NS {
+                    fail p.err_at_offset(ao, .InvalidNamespace, "the 'xml' prefix can only be bound to its reserved namespace")
+                }
+            } else {
+                if av == "" {
+                    fail p.err_at_offset(ao, .InvalidNamespace, "a namespace prefix cannot be bound to an empty namespace name in XML Namespaces 1.0")
+                }
+                if av == XML_NS || av == XMLNS_NS {
+                    fail p.err_at_offset(ao, .InvalidNamespace, "reserved namespace name cannot be bound to another prefix")
+                }
+                p.bind_ns(prefix, .Some(av))
+            }
+        }
+        i += 1u64
+    }
+    let elem_parts: Option<(str, str)> = split_qname(elem_raw)
+    if elem_parts is .None {
+        fail p.err_at_offset(off, .InvalidName, "element name is not a valid QName")
+    }
+    let (eprefix, elocal) = elem_parts ?? ("", "")
+    let euri: str = p.resolve_prefix(eprefix, off)?
+    let final_attrs: Vec<Attr> = []
+    let final_offsets: Vec<u64> = []
+    let j: u64 = 0u64
+    while j < raw_attrs.len() {
+        let an2: str = raw_attrs[j].name.clone()
+        if an2 == "xmlns" || starts_with_xmlns_colon(an2) {
+            j += 1u64
+            continue
+        }
+        let aoff: u64 = raw_attrs[j].offset
+        let aparts: Option<(str, str)> = split_qname(an2)
+        if aparts is .None {
+            fail p.err_at_offset(aoff, .InvalidName, "attribute name is not a valid QName")
+        }
+        let (aprefix, alocal) = aparts ?? ("", "")
+        let auri: str = if aprefix == "" { "" } else { p.resolve_prefix(aprefix, aoff)? }
+        final_attrs.push(Attr { local: alocal, prefix: aprefix, uri: auri, value: raw_attrs[j].value.clone() })
+        final_offsets.push(aoff)
+        j += 1u64
+    }
+    p.check_dup_expanded(final_attrs, final_offsets)?
+    if p.elems.len() >= p.opts.max_depth.to_u64() {
+        fail p.err_at_offset(off, .LimitExceeded { limit: .Depth }, "element nesting exceeds max_depth")
+    }
+    let attr_start: u32 = p.attrs.len().to_u32()
+    let attr_len: u32 = final_attrs.len().to_u32()
+    let fi: u64 = 0u64
+    while fi < final_attrs.len() {
+        let a = final_attrs[fi]
+        p.attrs.push(Attr {
+            local: a.local.clone(),
+            prefix: a.prefix.clone(),
+            uri: a.uri.clone(),
+            value: a.value.clone(),
+        })
+        fi += 1u64
+    }
+    let node_idx: u32 = p.add_node(.Element, elocal, eprefix, euri, "", off)?
+    p.nodes[node_idx.to_u64()].attr_start = attr_start
+    p.nodes[node_idx.to_u64()].attr_len = attr_len
+    if !empty {
+        p.elems.push(ElemFrame {
+            prefix: eprefix.clone(),
+            local: elocal.clone(),
+            uri: euri.clone(),
+            node_idx,
+            frame_depth: p.frames.len(),
+            ns_save_len: save_len,
+            last_child: 0u32,
+        })
+    } else {
+        p.restore_ns(save_len)
+    }
+}
+
+priv fn Parser.parse_end_tag(mut p: Parser) fails { Error } {
+    let off: u64 = p.abs_here()
+    p.advance()
+    p.advance()
+    let raw: str = p.read_name()?
+    p.skip_s()
+    p.expect_byte('>', .MalformedTag, "expected '>' to close end tag")?
+    if p.elems.len() == 0u64 {
+        fail p.err_at_offset(off, .MismatchedTag, "end tag has no matching start tag")
+    }
+    let parts: Option<(str, str)> = split_qname(raw)
+    if parts is .None {
+        fail p.err_at_offset(off, .InvalidName, "end tag name is not a valid QName")
+    }
+    let (prefix, local) = parts ?? ("", "")
+    let top: u64 = p.elems.len() - 1u64
+    let ep = p.elems[top]
+    if ep.prefix != prefix || ep.local != local {
+        fail p.err_at_offset(off, .MismatchedTag, "end tag does not match the open element")
+    }
+    if ep.frame_depth != p.frames.len() {
+        fail p.err_at_offset(off, .MismatchedTag, "end tag cannot close an element opened in another entity")
+    }
+    let save_len: u64 = ep.ns_save_len
+    p.restore_ns(save_len)
+    p.elems.truncate(top)
+}
+
+// ---------- content ----------
+
+priv fn Parser.parse_content(mut p: Parser) fails { Error } {
+    let text: str = std.text.with_capacity(64u64)
+    while p.elems.len() > 0u64 {
+        if p.at_frame_end() {
+            let k: u64 = p.frames.len() - 1u64
+            if p.frames[k].kind == .Document {
+                fail p.err(.MismatchedTag, "unexpected end of input: unclosed element")
+            }
+            p.flush_text(mut text)?
+            let expected: u64 = p.frames[k].elem_depth
+            if p.elems.len() != expected {
+                fail p.err(.MismatchedTag, "entity replacement text is not balanced")
+            }
+            p.pop_frame()
+            continue
+        }
+        let c: u8 = p.peek() ?? 0u8
+        if c == '<' {
+            p.flush_text(mut text)?
+            if p.looking_at("</") {
+                p.parse_end_tag()?
+                continue
+            }
+            if p.looking_at("<!--") {
+                let (body, coff) = p.parse_comment()?
+                p.add_node(.Comment, "", "", "", body, coff)?
+                continue
+            }
+            if p.looking_at("<![CDATA[") {
+                let (body, coff) = p.parse_cdata()?
+                if body.len() > 0u64 {
+                    p.add_node(.Text, "", "", "", body, coff)?
+                }
+                continue
+            }
+            if p.looking_at("<?") {
+                let (target, data, poff) = p.parse_pi()?
+                p.add_node(.Pi, target, "", "", data, poff)?
+                continue
+            }
+            if p.looking_at("<!") {
+                fail p.err(.MalformedTag, "declaration is not allowed inside element content")
+            }
+            p.parse_start_tag()?
+            continue
+        }
+        if c == '&' {
+            let at: u64 = p.abs_here()
+            let k: u64 = p.frames.len() - 1u64
+            let f = p.frames[k]
+            let d: [u8] = f.data
+            let pos: u64 = f.pos
+            let r: RefParse = p.parse_ref_bytes(d, pos, d.len, at)?
+            p.frames[k].pos = r.next
+            if r.kind == 1u8 {
+                text.push_scalar(r.ch)
+                if text.len() > p.opts.max_token_bytes.to_u64() {
+                    fail p.err_at_offset(at, .LimitExceeded { limit: .TokenBytes }, "text is longer than max_token_bytes")
+                }
+                continue
+            }
+            p.flush_text(mut text)?
+            let found: Option<u32> = p.lookup_entity(r.name)
+            if found is .None {
+                if p.external_decls_possible() && p.standalone != 1u8 {
+                    p.add_node(.SkippedEntity, r.name, "", "", "", at)?
+                    continue
+                }
+                fail p.err_at_offset(at, .UndeclaredEntity, "entity is not declared")
+            }
+            let eidx: u32 = found ?? 0u32
+            let kind: u8 = p.entities[eidx.to_u64()].kind
+            if kind == ENT_EXTERNAL_PARSED {
+                if p.opts.external_entities == .Forbid {
+                    fail p.err_at_offset(at, .ExternalEntityForbidden, "external entity references are forbidden by options")
+                }
+                p.add_node(.SkippedEntity, r.name, "", "", "", at)?
+                continue
+            }
+            if kind == ENT_UNPARSED {
+                fail p.err_at_offset(at, .UnparsedEntityReference, "reference to an unparsed entity is not allowed")
+            }
+            if kind != ENT_INTERNAL {
+                fail p.err_at_offset(at, .UndeclaredEntity, "entity is not a general parsed entity")
+            }
+            p.push_entity_frame(eidx, at)?
+            continue
+        }
+        // Character data run within the current frame.
+        let k2: u64 = p.frames.len() - 1u64
+        let f2 = p.frames[k2]
+        let d2: [u8] = f2.data
+        let n2: u64 = d2.len
+        let start: u64 = f2.pos
+        let mut_i: u64 = start
+        while mut_i < n2 {
+            let b: u8 = d2[mut_i]
+            if b == '<' || b == '&' { break }
+            if b == ']' && mut_i + 2u64 < n2 && d2[mut_i + 1u64] == ']' && d2[mut_i + 2u64] == '>' {
+                fail p.err_at_local(mut_i, .MalformedCdata, "']]>' is not allowed in character data")
+            }
+            mut_i += 1u64
+        }
+        if mut_i == start {
+            fail p.err(.MalformedTag, "unexpected character")
+        }
+        let chunk: str = utf8_copy(d2, start, mut_i)?
+        p.frames[k2].pos = mut_i
+        text.push(chunk)
+        if text.len() > p.opts.max_token_bytes.to_u64() {
+            fail p.err_at_local(start, .LimitExceeded { limit: .TokenBytes }, "text is longer than max_token_bytes")
+        }
+    }
+    p.flush_text(mut text)?
+}
+
+// ---------- document ----------
+
+/// Parses one document from a normalized source. The normalized text and line
+/// starts become part of the returned `Document`.
+priv fn parse_normalized(move norm: Normalized, opts: Options) -> Document fails { Error } {
+    let p: Parser = Parser.new(move norm, opts)
+    p.seed_predefined()
+    p.parse_prolog_and_document()?
+    let source: str = p.frames[0].data.clone()
+    Document {
+        nodes: p.nodes,
+        attrs: p.attrs,
+        source,
+        line_starts: p.line_starts,
+    }
+}
+
+priv fn Parser.parse_prolog_and_document(mut p: Parser) fails { Error } {
+    // Optional XML declaration (only where the document starts).
+    if p.abs_here() == 0u64 && p.looking_at("<?xml") {
+        let c5: Option<u8> = p.peek_n(5u64)
+        if c5 is .Some(b) && is_ascii_ws(b) {
+            p.parse_xml_decl()?
+        }
+    }
+    // Misc* then optional DOCTYPE then Misc* then root element.
+    let seen_root: bool = false
+    while true {
+        if p.at_frame_end() {
+            fail p.err(.NoRootElement, "document has no root element")
+        }
+        let had_s: bool = p.skip_s()
+        if p.at_frame_end() {
+            if seen_root { break }
+            fail p.err(.NoRootElement, "document has no root element")
+        }
+        let c: u8 = p.peek() ?? 0u8
+        if c == '<' {
+            if p.looking_at("<!--") {
+                let (body, coff) = p.parse_comment()?
+                let _ = p.add_node(.Comment, "", "", "", body, coff)?
+                continue
+            }
+            if p.looking_at("<?") {
+                // A PI; the XML declaration is only valid at offset 0 and
+                // parse_pi rejects the reserved 'xml' target.
+                let (target, data, poff) = p.parse_pi()?
+                p.add_node(.Pi, target, "", "", data, poff)?
+                continue
+            }
+            if p.looking_at("<!DOCTYPE") {
+                if seen_root {
+                    fail p.err(.MalformedDoctype, "DOCTYPE is not allowed after the root element")
+                }
+                if p.seen_doctype {
+                    fail p.err(.MalformedDoctype, "document has more than one DOCTYPE")
+                }
+                p.parse_doctype()?
+                continue
+            }
+            if p.looking_at("<!") {
+                fail p.err(.MalformedTag, "unexpected declaration in the prolog")
+            }
+            if p.looking_at("</") {
+                fail p.err(.MalformedTag, "unexpected end tag in the prolog")
+            }
+            // Root element.
+            p.parse_start_tag()?
+            seen_root = true
+            break
+        }
+        let _ = had_s
+        fail p.err(.MalformedTag, "character data is not allowed in the prolog")
+    }
+    // Content of the root element (p.elems is non-empty when not self-closing).
+    if p.elems.len() > 0u64 {
+        p.parse_content()?
+    }
+    // Epilog: only whitespace, comments, and PIs.
+    while true {
+        p.skip_s()
+        if p.at_frame_end() {
+            if p.frames.len() != 1u64 {
+                fail p.err(.MismatchedTag, "unbalanced entity frames after the root element")
+            }
+            break
+        }
+        let c: u8 = p.peek() ?? 0u8
+        if c == '<' {
+            if p.looking_at("<!--") {
+                let (body, coff) = p.parse_comment()?
+                p.add_node(.Comment, "", "", "", body, coff)?
+                continue
+            }
+            if p.looking_at("<?") {
+                let (target, data, poff) = p.parse_pi()?
+                p.add_node(.Pi, target, "", "", data, poff)?
+                continue
+            }
+            if p.looking_at("</") {
+                fail p.err(.MultipleRootElements, "end tag after the root element")
+            }
+            fail p.err(.MultipleRootElements, "document has more than one root element")
+        }
+        fail p.err(.ContentAfterRoot, "character data is not allowed after the root element")
+    }
+}
+
+// ---------- Internal DTD subset: declaration grammar, entities, attribute-list
+// declarations, and the non-validating processing obligations of XML 1.0 §5.1.
+
+priv const ENT_INTERNAL: u8 = 1u8
+priv const ENT_EXTERNAL_PARSED: u8 = 2u8
+priv const ENT_UNPARSED: u8 = 3u8
+priv const ENT_INTERNAL_PE: u8 = 4u8
+priv const ENT_EXTERNAL_PE: u8 = 5u8
+
+priv struct EntityDecl {
+    name: str,
+    kind: u8,
+    value: str,
+}
+
+priv struct AttrDecl {
+    name: str,
+    non_cdata: bool,
+    has_default: bool,
+    default_value: str,
+}
+
+priv struct ElemDecls {
+    attrs: Vec<AttrDecl>,
+    map: std.SecureMap<str, u32>,
+}
+
+priv fn Parser.seed_predefined(mut p: Parser) {
+    p.add_entity_raw("lt", ENT_INTERNAL, "&#60;")
+    p.add_entity_raw("gt", ENT_INTERNAL, "&#62;")
+    p.add_entity_raw("amp", ENT_INTERNAL, "&#38;")
+    p.add_entity_raw("apos", ENT_INTERNAL, "&#39;")
+    p.add_entity_raw("quot", ENT_INTERNAL, "&#34;")
+}
+
+priv fn Parser.add_entity_raw(mut p: Parser, name: str, kind: u8, value: str) {
+    let idx: u32 = p.entities.len().to_u32()
+    p.entities.push(EntityDecl { name: name.clone(), kind, value: value.clone() })
+    let k: str = name.clone()
+    p.entity_map.insert(move k, move idx)
+}
+
+/// Looks up a general entity by name.
+priv fn Parser.lookup_entity(p: Parser, name: str) -> Option<u32> {
+    p.entity_map.get_cloned_str(name)
+}
+
+priv fn pe_key(name: str) -> str {
+    let k: str = std.text.with_capacity(name.len() + 1u64)
+    k.push("%")
+    k.push(name)
+    k
+}
+
+/// Looks up a parameter entity by name.
+priv fn Parser.lookup_pe(p: Parser, name: str) -> Option<u32> {
+    let k: str = pe_key(name)
+    p.entity_map.get_cloned_str(k)
+}
+
+priv fn Parser.external_decls_possible(p: Parser) -> bool {
+    p.saw_external_subset || p.saw_unread_pe || p.saw_pe_ref
+}
+
+/// Whether an attribute declared for `elem_raw` has a non-CDATA type (and so
+/// gets whitespace collapsing in §3.3.3 normalization).
+priv fn Parser.decl_is_non_cdata(p: Parser, elem_raw: str, attr_name: str) -> bool {
+    let eo: Option<u32> = p.elem_map.get_cloned_str(elem_raw)
+    if eo is .None { return false }
+    let ed = p.elem_decls[(eo ?? 0u32).to_u64()]
+    let ai: Option<u32> = ed.map.get_cloned_str(attr_name)
+    if ai is .Some(i) {
+        return ed.attrs[i.to_u64()].non_cdata
+    }
+    false
+}
+
+/// Adds default attributes declared for `elem_raw` that are absent from the
+/// start tag (XML 1.0 §5.1).
+priv fn Parser.apply_defaults(mut p: Parser, elem_raw: str, mut raw_attrs: Vec<RawAttr>) fails { Error } {
+    let eo: Option<u32> = p.elem_map.get_cloned_str(elem_raw)
+    if eo is .None { return }
+    let ei: u64 = (eo ?? 0u32).to_u64()
+    let count: u64 = p.elem_decls[ei].attrs.len()
+    let i: u64 = 0u64
+    while i < count {
+        let dname: str = p.elem_decls[ei].attrs[i].name.clone()
+        let hasdef: bool = p.elem_decls[ei].attrs[i].has_default
+        let dval: str = p.elem_decls[ei].attrs[i].default_value.clone()
+        if hasdef {
+            let present: bool = false
+            let j: u64 = 0u64
+            while j < raw_attrs.len() {
+                if raw_attrs[j].name == dname {
+                    present = true
+                    break
+                }
+                j += 1u64
+            }
+            if !present {
+                if raw_attrs.len() >= p.opts.max_attributes_per_element.to_u64() {
+                    fail p.err(.LimitExceeded { limit: .Attributes }, "too many attributes on an element (with defaults)")
+                }
+                let at: u64 = p.abs_here()
+                raw_attrs.push(RawAttr { name: dname, value: dval, offset: at })
+            }
+        }
+        i += 1u64
+    }
+}
+
+// ---------- DOCTYPE and the internal subset ----------
+
+priv fn Parser.parse_doctype(mut p: Parser) fails { Error } {
+    let off: u64 = p.abs_here()
+    p.seen_doctype = true
+    let kw_len: u64 = 9u64
+    let mut_i: u64 = 0u64
+    while mut_i < kw_len {
+        p.advance()
+        mut_i += 1u64
+    }
+    if !p.skip_s() {
+        fail p.err_at_offset(off, .MalformedDoctype, "DOCTYPE needs a name")
+    }
+    let _name: str = p.read_name()?
+    let had_s: bool = p.skip_s()
+    if had_s && (p.looking_at("SYSTEM") || p.looking_at("PUBLIC")) {
+        p.parse_external_id()?
+        p.saw_external_subset = true
+        if p.opts.external_entities == .Forbid {
+            fail p.err_at_offset(off, .ExternalEntityForbidden, "external DTD subsets are forbidden by options")
+        }
+        p.skip_s()
+    }
+    if (p.peek() ?? 0u8) == '[' {
+        p.advance()
+        p.parse_int_subset()?
+        p.skip_s()
+    }
+    p.expect_byte('>', .MalformedDoctype, "expected '>' to close DOCTYPE")?
+}
+
+priv fn Parser.parse_external_id(mut p: Parser) fails { Error } {
+    let off: u64 = p.abs_here()
+    if p.looking_at("SYSTEM") {
+        let mut_i: u64 = 0u64
+        while mut_i < 6u64 {
+            p.advance()
+            mut_i += 1u64
+        }
+        if !p.skip_s() {
+            fail p.err_at_offset(off, .MalformedDtd, "SYSTEM needs a system literal")
+        }
+        let _sys: str = p.read_system_literal()?
+        return
+    }
+    if p.looking_at("PUBLIC") {
+        let mut_i: u64 = 0u64
+        while mut_i < 6u64 {
+            p.advance()
+            mut_i += 1u64
+        }
+        if !p.skip_s() {
+            fail p.err_at_offset(off, .MalformedDtd, "PUBLIC needs a public identifier")
+        }
+        let _pub: str = p.read_pubid_literal()?
+        if !p.skip_s() {
+            fail p.err_at_offset(off, .MalformedDtd, "PUBLIC external identifier needs a system literal")
+        }
+        let _sys: str = p.read_system_literal()?
+        return
+    }
+    fail p.err_at_offset(off, .MalformedDtd, "expected SYSTEM or PUBLIC")
+}
+
+priv fn Parser.read_system_literal(mut p: Parser) -> str fails { Error } {
+    let q: u8 = p.peek() ?? 0u8
+    if q != '"' && q != '\'' {
+        fail p.err(.MalformedDtd, "expected a quoted system literal")
+    }
+    p.advance()
+    let k: u64 = p.frames.len() - 1u64
+    let f = p.frames[k]
+    let d: [u8] = f.data
+    let n: u64 = d.len
+    let start: u64 = f.pos
+    let i: u64 = start
+    while i < n && d[i] != q {
+        if d[i] == '#' {
+            fail p.err_at_local(i, .MalformedDtd, "fragment identifier is not allowed in a system identifier")
+        }
+        if i - start > p.opts.max_token_bytes.to_u64() {
+            fail p.err_at_local(start, .LimitExceeded { limit: .TokenBytes }, "literal is longer than max_token_bytes")
+        }
+        i += 1u64
+    }
+    if i >= n {
+        fail p.err_at_local(start, .MalformedDtd, "unterminated system literal")
+    }
+    let s: str = utf8_copy(d, start, i)?
+    p.frames[k].pos = i + 1u64
+    s
+}
+
+priv fn is_pubid_char(c: u8) -> bool {
+    if c == 0x20u8 || c == 0x0Du8 || c == 0x0Au8 { return true }
+    if c >= 'a' && c <= 'z' { return true }
+    if c >= 'A' && c <= 'Z' { return true }
+    if c >= '0' && c <= '9' { return true }
+    c == '-' || c == '\'' || c == '(' || c == ')' || c == '+' || c == ','
+        || c == '.' || c == '/' || c == ':' || c == '=' || c == '?' || c == ';'
+        || c == '!' || c == '*' || c == '#' || c == '@' || c == '$' || c == '_' || c == '%'
+}
+
+priv fn Parser.read_pubid_literal(mut p: Parser) -> str fails { Error } {
+    let q: u8 = p.peek() ?? 0u8
+    if q != '"' && q != '\'' {
+        fail p.err(.MalformedDtd, "expected a quoted public identifier")
+    }
+    p.advance()
+    let k: u64 = p.frames.len() - 1u64
+    let f = p.frames[k]
+    let d: [u8] = f.data
+    let n: u64 = d.len
+    let start: u64 = f.pos
+    let i: u64 = start
+    while i < n && d[i] != q {
+        if !is_pubid_char(d[i]) {
+            fail p.err_at_local(i, .MalformedDtd, "character is not allowed in a public identifier")
+        }
+        if i - start > p.opts.max_token_bytes.to_u64() {
+            fail p.err_at_local(start, .LimitExceeded { limit: .TokenBytes }, "literal is longer than max_token_bytes")
+        }
+        i += 1u64
+    }
+    if i >= n {
+        fail p.err_at_local(start, .MalformedDtd, "unterminated public identifier")
+    }
+    let s: str = utf8_copy(d, start, i)?
+    p.frames[k].pos = i + 1u64
+    s
+}
+
+priv fn Parser.parse_int_subset(mut p: Parser) fails { Error } {
+    loop {
+        if p.at_frame_end() {
+            if p.frames.len() == 1u64 {
+                fail p.err(.MalformedDtd, "unterminated internal DTD subset")
+            }
+            p.pop_frame()
+            continue
+        }
+        p.skip_s()
+        if p.at_frame_end() { continue }
+        let c: u8 = p.peek() ?? 0u8
+        if c == ']' {
+            if p.frames.len() != 1u64 {
+                fail p.err(.MalformedDtd, "unexpected ']' in a parameter entity replacement")
+            }
+            p.advance()
+            return
+        }
+        if c == '%' {
+            p.parse_pe_reference()?
+            continue
+        }
+        if c == '<' {
+            if p.looking_at("<!--") {
+                let _ = p.parse_comment()?
+                continue
+            }
+            if p.looking_at("<?") {
+                let _ = p.parse_pi()?
+                continue
+            }
+            if p.looking_at("<!ELEMENT") {
+                p.parse_element_decl()?
+                continue
+            }
+            if p.looking_at("<!ATTLIST") {
+                p.parse_attlist_decl()?
+                continue
+            }
+            if p.looking_at("<!ENTITY") {
+                p.parse_entity_decl()?
+                continue
+            }
+            if p.looking_at("<!NOTATION") {
+                p.parse_notation_decl()?
+                continue
+            }
+            fail p.err(.MalformedDtd, "unexpected markup declaration in the internal DTD subset")
+        }
+        fail p.err(.MalformedDtd, "unexpected character in the internal DTD subset")
+    }
+}
+
+priv fn Parser.parse_pe_reference(mut p: Parser) fails { Error } {
+    let at: u64 = p.abs_here()
+    p.advance()
+    let name: str = p.read_name()?
+    p.expect_byte(';', .MalformedDtd, "parameter entity reference must end with ';'")?
+    p.saw_pe_ref = true
+    if has_colon(name) {
+        fail p.err_at_offset(at, .InvalidNamespace, "entity names must not contain a colon in a namespace-well-formed document")
+    }
+    let found: Option<u32> = p.lookup_pe(name)
+    if found is .None {
+        if p.external_decls_possible() && p.standalone != 1u8 {
+            p.saw_unread_pe = true
+            p.stop_decls = true
+            return
+        }
+        fail p.err_at_offset(at, .UndeclaredEntity, "parameter entity is not declared")
+    }
+    let eidx: u32 = found ?? 0u32
+    let kind: u8 = p.entities[eidx.to_u64()].kind
+    if kind == ENT_INTERNAL_PE {
+        p.push_pe_frame(eidx, at)?
+        return
+    }
+    if kind == ENT_EXTERNAL_PE {
+        p.saw_unread_pe = true
+        if p.standalone != 1u8 {
+            p.stop_decls = true
+        }
+        return
+    }
+    fail p.err_at_offset(at, .MalformedDtd, "parameter entity reference does not name a parameter entity")
+}
+
+/// Pushes an internal parameter entity's replacement text (padded with one
+/// leading and one following space, XML 1.0 §4.4.8) as a DTD input frame.
+priv fn Parser.push_pe_frame(mut p: Parser, entity_idx: u32, site: u64) fails { Error } {
+    let value: str = p.entities[entity_idx.to_u64()].value.clone()
+    let i: u64 = 1u64
+    while i < p.frames.len() {
+        if p.frames[i].entity_idx == entity_idx {
+            fail p.err_at_offset(site, .RecursiveEntity, "recursive parameter entity reference")
+        }
+        i += 1u64
+    }
+    let depth: u64 = p.frames.len() - 1u64
+    if depth >= p.opts.max_entity_depth.to_u64() {
+        fail p.err_at_offset(site, .LimitExceeded { limit: .EntityDepth }, "entity expansion depth limit exceeded")
+    }
+    p.charge_expansion(value.len())?
+    let data: str = std.text.with_capacity(value.len() + 2u64)
+    data.push(" ")
+    data.push(value)
+    data.push(" ")
+    p.active.push(entity_idx)
+    p.frames.push(Frame {
+        data,
+        pos: 0u64,
+        kind: .ParameterEntity,
+        elem_depth: p.elems.len(),
+        entity_idx,
+        site_offset: site,
+    })
+}
+
+// ---------- entity declarations ----------
+
+/// The value of a replacement text that is exactly one character reference,
+/// or `.None`.
+priv fn single_char_ref_value(value: str) -> Option<u32> {
+    let b: [u8] = value
+    let n: u64 = b.len
+    if n < 4u64 || b[0] != '&' || b[1] != '#' || b[n - 1u64] != ';' { return .None }
+    let i: u64 = 2u64
+    let value_out: u32 = 0u32
+    if i < n && b[i] == 'x' {
+        i += 1u64
+        let digits: u32 = 0u32
+        while i < n - 1u64 {
+            let c: u8 = b[i]
+            let ok: bool = (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')
+            if !ok { return .None }
+            if value_out <= 0x10FFFFu32 {
+                let next: u32 = value_out * 16u32 + hex_val(c)
+                if next > 0x10FFFFu32 { return .None }
+                value_out = next
+            }
+            digits += 1u32
+            i += 1u64
+        }
+        if digits == 0u32 { return .None }
+        return .Some(value_out)
+    }
+    let digits2: u32 = 0u32
+    while i < n - 1u64 {
+        let c: u8 = b[i]
+        if !is_digit_ascii(c) { return .None }
+        if value_out <= 0x10FFFFu32 {
+            let next: u32 = value_out * 10u32 + (c - '0').to_u32()
+            if next > 0x10FFFFu32 { return .None }
+            value_out = next
+        }
+        digits2 += 1u32
+        i += 1u64
+    }
+    if digits2 == 0u32 { return .None }
+    .Some(value_out)
+}
+
+priv fn predefined_char(name: str) -> Option<u32> {
+    if name == "lt" { return .Some(0x3Cu32) }
+    if name == "gt" { return .Some(0x3Eu32) }
+    if name == "amp" { return .Some(0x26u32) }
+    if name == "apos" { return .Some(0x27u32) }
+    if name == "quot" { return .Some(0x22u32) }
+    .None
+}
+
+priv fn Parser.declare_entity(mut p: Parser, name: str, kind: u8, value: str, at: u64) fails { Error } {
+    let is_pe: bool = kind == ENT_INTERNAL_PE || kind == ENT_EXTERNAL_PE
+    let pre: Option<u32> = predefined_char(name)
+    if pre is .Some(want) && !is_pe {
+        if name == "lt" || name == "amp" {
+            if kind != ENT_INTERNAL {
+                fail p.err_at_offset(at, .MalformedDtd, "predefined entity must be declared as an internal entity")
+            }
+            let got: Option<u32> = single_char_ref_value(value)
+            if got is .None || (got ?? 0u32) != want {
+                fail p.err_at_offset(at, .MalformedDtd, "predefined entity declaration must be its single-character character reference")
+            }
+        }
+        return
+    }
+    let key: str = if is_pe { pe_key(name) } else { name.clone() }
+    let existing: Option<u32> = p.entity_map.get_cloned_str(key)
+    if existing is .Some(_) { return } // first declaration is binding
+    if p.entities.len() >= p.opts.max_entity_declarations.to_u64() {
+        fail p.err_at_offset(at, .LimitExceeded { limit: .EntityDeclarations }, "too many entity declarations")
+    }
+    let idx: u32 = p.entities.len().to_u32()
+    p.entities.push(EntityDecl { name: name.clone(), kind, value: value.clone() })
+    p.entity_map.insert(move key, move idx)
+}
+
+priv fn Parser.parse_entity_decl(mut p: Parser) fails { Error } {
+    let off: u64 = p.abs_here()
+    let mut_i: u64 = 0u64
+    while mut_i < 8u64 {
+        p.advance()
+        mut_i += 1u64
+    }
+    if !p.skip_s() {
+        fail p.err_at_offset(off, .MalformedDtd, "ENTITY needs a name")
+    }
+    let is_pe: bool = (p.peek() ?? 0u8) == '%'
+    if is_pe {
+        p.advance()
+        if !p.skip_s() {
+            fail p.err_at_offset(off, .MalformedDtd, "ENTITY % needs a name")
+        }
+        let name: str = p.read_name()?
+        if has_colon(name) {
+            fail p.err_at_offset(off, .InvalidNamespace, "entity names must not contain a colon in a namespace-well-formed document")
+        }
+        if !p.skip_s() {
+            fail p.err_at_offset(off, .MalformedDtd, "ENTITY needs a value")
+        }
+        let c: u8 = p.peek() ?? 0u8
+        if c == '"' || c == '\'' {
+            let val: str = p.parse_entity_value()?
+            p.skip_s()
+            p.expect_byte('>', .MalformedDtd, "expected '>' to close ENTITY")?
+            if !p.stop_decls {
+                p.declare_entity(name, ENT_INTERNAL_PE, val, off)?
+            }
+            return
+        }
+        if p.looking_at("SYSTEM") || p.looking_at("PUBLIC") {
+            p.parse_external_id()?
+            p.skip_s()
+            p.expect_byte('>', .MalformedDtd, "expected '>' to close ENTITY")?
+            if !p.stop_decls {
+                p.declare_entity(name, ENT_EXTERNAL_PE, "", off)?
+            }
+            return
+        }
+        fail p.err_at_offset(off, .MalformedDtd, "expected a parameter entity value")
+    }
+    let name: str = p.read_name()?
+    if has_colon(name) {
+        fail p.err_at_offset(off, .InvalidNamespace, "entity names must not contain a colon in a namespace-well-formed document")
+    }
+    if !p.skip_s() {
+        fail p.err_at_offset(off, .MalformedDtd, "ENTITY needs a value")
+    }
+    let c: u8 = p.peek() ?? 0u8
+    if c == '"' || c == '\'' {
+        let val: str = p.parse_entity_value()?
+        p.skip_s()
+        p.expect_byte('>', .MalformedDtd, "expected '>' to close ENTITY")?
+        if !p.stop_decls {
+            p.declare_entity(name, ENT_INTERNAL, val, off)?
+        }
+        return
+    }
+    if p.looking_at("SYSTEM") || p.looking_at("PUBLIC") {
+        p.parse_external_id()?
+        let had_s: bool = p.skip_s()
+        let unparsed: bool = false
+        if had_s && p.looking_at("NDATA") {
+            let mut_k: u64 = 0u64
+            while mut_k < 5u64 {
+                p.advance()
+                mut_k += 1u64
+            }
+            if !p.skip_s() {
+                fail p.err_at_offset(off, .MalformedDtd, "NDATA needs a notation name")
+            }
+            let notation: str = p.read_name()?
+            if has_colon(notation) {
+                fail p.err_at_offset(off, .InvalidNamespace, "notation names must not contain a colon in a namespace-well-formed document")
+            }
+            unparsed = true
+        }
+        p.skip_s()
+        p.expect_byte('>', .MalformedDtd, "expected '>' to close ENTITY")?
+        if !p.stop_decls {
+            if unparsed {
+                p.declare_entity(name, ENT_UNPARSED, "", off)?
+            } else {
+                p.declare_entity(name, ENT_EXTERNAL_PARSED, "", off)?
+            }
+        }
+        return
+    }
+    fail p.err_at_offset(off, .MalformedDtd, "expected an entity value or external identifier")
+}
+
+/// Parses a quoted EntityValue and returns its replacement text: character
+/// references are expanded, parameter entity references are included, and
+/// general entity references are bypassed as literal `&name;` (XML 1.0 §4.5).
+priv fn Parser.parse_entity_value(mut p: Parser) -> str fails { Error } {
+    let q: u8 = p.peek() ?? 0u8
+    if q != '"' && q != '\'' {
+        fail p.err(.MalformedDtd, "expected a quoted entity value")
+    }
+    p.advance()
+    let k: u64 = p.frames.len() - 1u64
+    let f = p.frames[k]
+    let d: [u8] = f.data
+    let n: u64 = d.len
+    let start: u64 = f.pos
+    let i: u64 = start
+    let out: str = std.text.with_capacity(32u64)
+    while true {
+        if i >= n {
+            fail p.err_at_local(start, .MalformedDtd, "unterminated entity value")
+        }
+        let c: u8 = d[i]
+        if c == q {
+            p.frames[k].pos = i + 1u64
+            return out
+        }
+        if c == 0x25u8 {
+            // WFC PEs in Internal Subset: parameter-entity references must not
+            // occur within markup declarations in the internal subset.
+            fail p.err_at_local(i, .MalformedDtd, "parameter entity reference is not allowed within a declaration in the internal subset")
+        }
+        if c == 0x26u8 {
+            let at: u64 = p.abs_at(i)
+            let r: RefParse = p.parse_ref_bytes(d, i, n, at)?
+            if r.kind == 1u8 {
+                out.push_scalar(r.ch)
+            } else {
+                let raw: str = utf8_copy(d, i, r.next)?
+                out.push(raw)
+            }
+            i = r.next
+            if out.len() > p.opts.max_token_bytes.to_u64() {
+                fail p.err_at_offset(at, .LimitExceeded { limit: .TokenBytes }, "entity value is longer than max_token_bytes")
+            }
+            continue
+        }
+        let cp: u32 = scalar_at(d, i, n)
+        if cp == 0xFFFFFFFFu32 {
+            fail p.err_at_local(i, .MalformedDtd, "invalid character in entity value")
+        }
+        out.push_scalar(cp)
+        i += text_width(c)
+        if out.len() > p.opts.max_token_bytes.to_u64() {
+            fail p.err_at_local(i, .LimitExceeded { limit: .TokenBytes }, "entity value is longer than max_token_bytes")
+        }
+    }
+    out
+}
+
+// ---------- ATTLIST ----------
+
+priv fn Parser.ensure_elem_decls(mut p: Parser, name: str) -> u32 {
+    let found: Option<u32> = p.elem_map.get_cloned_str(name)
+    if found is .Some(i) { return i }
+    let idx: u32 = p.elem_decls.len().to_u32()
+    p.elem_decls.push(ElemDecls { attrs: [], map: std.SecureMap.with_key(hkey()) })
+    let k: str = name.clone()
+    p.elem_map.insert(move k, move idx)
+    idx
+}
+
+priv fn Parser.read_nmtoken(mut p: Parser) -> str fails { Error } {
+    let k: u64 = p.frames.len() - 1u64
+    let f = p.frames[k]
+    let d: [u8] = f.data
+    let n: u64 = d.len
+    let start: u64 = f.pos
+    let end: u64 = scan_nmtoken_bytes(d, start, n)
+    if end == start {
+        fail p.err(.MalformedDtd, "expected an Nmtoken")
+    }
+    if end - start > p.opts.max_name_bytes.to_u64() {
+        fail p.err_at_local(start, .LimitExceeded { limit: .NameBytes }, "name is longer than max_name_bytes")
+    }
+    let s: str = utf8_copy(d, start, end)?
+    p.frames[k].pos = end
+    s
+}
+
+/// Reads an attribute type; returns whether it is a non-CDATA type.
+priv fn Parser.parse_att_type(mut p: Parser) -> bool fails { Error } {
+    let off: u64 = p.abs_here()
+    if p.looking_at("CDATA") {
+        let mut_i: u64 = 0u64
+        while mut_i < 5u64 {
+            p.advance()
+            mut_i += 1u64
+        }
+        return false
+    }
+    if p.looking_at("IDREFS") {
+        let mut_i: u64 = 0u64
+        while mut_i < 6u64 {
+            p.advance()
+            mut_i += 1u64
+        }
+        return true
+    }
+    if p.looking_at("IDREF") {
+        let mut_i: u64 = 0u64
+        while mut_i < 5u64 {
+            p.advance()
+            mut_i += 1u64
+        }
+        return true
+    }
+    if p.looking_at("ID") {
+        p.advance()
+        p.advance()
+        return true
+    }
+    if p.looking_at("ENTITIES") {
+        let mut_i: u64 = 0u64
+        while mut_i < 8u64 {
+            p.advance()
+            mut_i += 1u64
+        }
+        return true
+    }
+    if p.looking_at("ENTITY") {
+        let mut_i: u64 = 0u64
+        while mut_i < 6u64 {
+            p.advance()
+            mut_i += 1u64
+        }
+        return true
+    }
+    if p.looking_at("NMTOKENS") {
+        let mut_i: u64 = 0u64
+        while mut_i < 8u64 {
+            p.advance()
+            mut_i += 1u64
+        }
+        return true
+    }
+    if p.looking_at("NMTOKEN") {
+        let mut_i: u64 = 0u64
+        while mut_i < 7u64 {
+            p.advance()
+            mut_i += 1u64
+        }
+        return true
+    }
+    if p.looking_at("NOTATION") {
+        let mut_i: u64 = 0u64
+        while mut_i < 8u64 {
+            p.advance()
+            mut_i += 1u64
+        }
+        if !p.skip_s() {
+            fail p.err_at_offset(off, .MalformedDtd, "NOTATION needs a parenthesized name list")
+        }
+        p.expect_byte('(', .MalformedDtd, "expected '(' after NOTATION")?
+        p.skip_s()
+        let _ = p.read_name()?
+        p.skip_s()
+        while (p.peek() ?? 0u8) == '|' {
+            p.advance()
+            p.skip_s()
+            let _ = p.read_name()?
+            p.skip_s()
+        }
+        p.expect_byte(')', .MalformedDtd, "expected ')' after NOTATION names")?
+        return true
+    }
+    if (p.peek() ?? 0u8) == '(' {
+        p.advance()
+        p.skip_s()
+        let _ = p.read_nmtoken()?
+        p.skip_s()
+        while (p.peek() ?? 0u8) == '|' {
+            p.advance()
+            p.skip_s()
+            let _ = p.read_nmtoken()?
+            p.skip_s()
+        }
+        p.expect_byte(')', .MalformedDtd, "expected ')' after enumeration")?
+        return true
+    }
+    fail p.err_at_offset(off, .MalformedDtd, "expected an attribute type")
+    false
+}
+
+/// Validates the reference syntax of an attribute literal in a declaration
+/// (entities may be declared later in the subset; expansion happens when the
+/// default value is actually used).
+priv fn Parser.validate_attvalue_syntax(p: Parser, raw: str, at: u64) fails { Error } {
+    let b: [u8] = raw
+    let n: u64 = b.len
+    let i: u64 = 0u64
+    while i < n {
+        let c: u8 = b[i]
+        if c == 0x3Cu8 {
+            fail p.err_at_offset(at, .MalformedAttribute, "'<' is not allowed in an attribute value")
+        }
+        if c == 0x26u8 {
+            let r: RefParse = p.parse_ref_bytes(b, i, n, at)?
+            i = r.next
+            continue
+        }
+        i += 1u64
+    }
+}
+
+priv fn Parser.add_attr_decl(mut p: Parser, ei: u32, name: str, non_cdata: bool, has_default: bool, default_value: str) {
+    let existing: Option<u32> = p.elem_decls[ei.to_u64()].map.get_cloned_str(name)
+    if existing is .Some(_) { return }
+    let idx: u32 = p.elem_decls[ei.to_u64()].attrs.len().to_u32()
+    p.elem_decls[ei.to_u64()].attrs.push(AttrDecl {
+        name: name.clone(),
+        non_cdata,
+        has_default,
+        default_value: default_value.clone(),
+    })
+    let k: str = name.clone()
+    p.elem_decls[ei.to_u64()].map.insert(move k, move idx)
+}
+
+priv fn Parser.parse_attlist_decl(mut p: Parser) fails { Error } {
+    let off: u64 = p.abs_here()
+    let mut_i: u64 = 0u64
+    while mut_i < 9u64 {
+        p.advance()
+        mut_i += 1u64
+    }
+    if !p.skip_s() {
+        fail p.err_at_offset(off, .MalformedDtd, "ATTLIST needs an element name")
+    }
+    let elem_name: str = p.read_name()?
+    let register: bool = !p.stop_decls
+    let ei: u32 = if register { p.ensure_elem_decls(elem_name) } else { 0u32 }
+    loop {
+        let had_s: bool = p.skip_s()
+        if (p.peek() ?? 0u8) == '>' {
+            p.advance()
+            return
+        }
+        if !had_s {
+            fail p.err_at_offset(off, .MalformedDtd, "expected whitespace before attribute definition")
+        }
+        let attr_name: str = p.read_name()?
+        if !p.skip_s() {
+            fail p.err_at_offset(off, .MalformedDtd, "ATTLIST attribute definition needs a type")
+        }
+        let non_cdata: bool = p.parse_att_type()?
+        if !p.skip_s() {
+            fail p.err_at_offset(off, .MalformedDtd, "ATTLIST attribute definition needs a default declaration")
+        }
+        let has_default: bool = false
+        let default_raw: str = ""
+        if p.looking_at("#REQUIRED") {
+            let mut_k: u64 = 0u64
+            while mut_k < 9u64 {
+                p.advance()
+                mut_k += 1u64
+            }
+        } else if p.looking_at("#IMPLIED") {
+            let mut_k: u64 = 0u64
+            while mut_k < 8u64 {
+                p.advance()
+                mut_k += 1u64
+            }
+        } else {
+            if p.looking_at("#FIXED") {
+                let mut_k: u64 = 0u64
+                while mut_k < 6u64 {
+                    p.advance()
+                    mut_k += 1u64
+                }
+                if !p.skip_s() {
+                    fail p.err_at_offset(off, .MalformedDtd, "#FIXED needs an attribute value")
+                }
+            }
+            let raw: str = p.read_att_literal_raw()?
+            p.validate_attvalue_syntax(raw, off)?
+            // XML 1.0 §5.1: normalize and expand the default value when the
+            // declaration is read, using the entities declared so far.
+            default_raw = p.normalize_att_raw(raw, non_cdata)?
+            has_default = true
+        }
+        if register {
+            p.add_attr_decl(ei, attr_name, non_cdata, has_default, default_raw)
+        }
+    }
+    fail p.err_at_offset(off, .MalformedDtd, "unterminated ATTLIST declaration")
+}
+
+// ---------- ELEMENT and NOTATION ----------
+
+priv fn Parser.parse_element_decl(mut p: Parser) fails { Error } {
+    let off: u64 = p.abs_here()
+    let mut_i: u64 = 0u64
+    while mut_i < 9u64 {
+        p.advance()
+        mut_i += 1u64
+    }
+    if !p.skip_s() {
+        fail p.err_at_offset(off, .MalformedDtd, "ELEMENT needs a name")
+    }
+    let _name: str = p.read_name()?
+    if !p.skip_s() {
+        fail p.err_at_offset(off, .MalformedDtd, "ELEMENT needs a content specification")
+    }
+    p.parse_contentspec(0u32)?
+    p.skip_s()
+    p.expect_byte('>', .MalformedDtd, "expected '>' to close ELEMENT")?
+}
+
+priv fn Parser.parse_contentspec(mut p: Parser, depth: u32) fails { Error } {
+    let off: u64 = p.abs_here()
+    if p.looking_at("EMPTY") {
+        let mut_i: u64 = 0u64
+        while mut_i < 5u64 {
+            p.advance()
+            mut_i += 1u64
+        }
+        return
+    }
+    if p.looking_at("ANY") {
+        let mut_i: u64 = 0u64
+        while mut_i < 3u64 {
+            p.advance()
+            mut_i += 1u64
+        }
+        return
+    }
+    if (p.peek() ?? 0u8) != '(' {
+        fail p.err_at_offset(off, .MalformedDtd, "expected a content specification")
+    }
+    p.advance()
+    p.skip_s()
+    if p.looking_at("#PCDATA") {
+        let mut_i: u64 = 0u64
+        while mut_i < 7u64 {
+            p.advance()
+            mut_i += 1u64
+        }
+        p.skip_s()
+        let names: u64 = 0u64
+        while (p.peek() ?? 0u8) == '|' {
+            p.advance()
+            p.skip_s()
+            let _ = p.read_name()?
+            p.skip_s()
+            names += 1u64
+        }
+        p.expect_byte(')', .MalformedDtd, "expected ')' in mixed content")?
+        if (p.peek() ?? 0u8) == '*' {
+            p.advance()
+        } else if names > 0u64 {
+            fail p.err_at_offset(off, .MalformedDtd, "mixed content with element names must end with ')*'")
+        }
+        return
+    }
+    p.parse_children_group(depth)?
+}
+
+priv fn Parser.parse_cp(mut p: Parser, depth: u32) fails { Error } {
+    if depth > 256u32 {
+        fail p.err(.LimitExceeded { limit: .Depth }, "content model nesting is too deep")
+    }
+    p.skip_s()
+    if (p.peek() ?? 0u8) == '(' {
+        p.advance()
+        p.parse_children_group(depth)?
+        return
+    }
+    let _ = p.read_name()?
+    let suf: u8 = p.peek() ?? 0u8
+    if suf == '?' || suf == '*' || suf == '+' {
+        p.advance()
+    }
+}
+
+priv fn Parser.parse_children_group(mut p: Parser, depth: u32) fails { Error } {
+    p.skip_s()
+    p.parse_cp(depth + 1u32)?
+    p.skip_s()
+    let sep: u8 = p.peek() ?? 0u8
+    if sep == '|' || sep == ',' {
+        while (p.peek() ?? 0u8) == sep {
+            p.advance()
+            p.parse_cp(depth + 1u32)?
+            p.skip_s()
+        }
+        p.expect_byte(')', .MalformedDtd, "expected ')' in content model")?
+    } else if sep == ')' {
+        p.advance()
+    } else {
+        fail p.err(.MalformedDtd, "expected ',', '|' or ')' in content model")
+    }
+    let suf: u8 = p.peek() ?? 0u8
+    if suf == '?' || suf == '*' || suf == '+' {
+        p.advance()
+    }
+}
+
+priv fn Parser.parse_notation_decl(mut p: Parser) fails { Error } {
+    let off: u64 = p.abs_here()
+    let mut_i: u64 = 0u64
+    while mut_i < 10u64 {
+        p.advance()
+        mut_i += 1u64
+    }
+    if !p.skip_s() {
+        fail p.err_at_offset(off, .MalformedDtd, "NOTATION needs a name")
+    }
+    let not_name: str = p.read_name()?
+    if has_colon(not_name) {
+        fail p.err_at_offset(off, .InvalidNamespace, "notation names must not contain a colon in a namespace-well-formed document")
+    }
+    if !p.skip_s() {
+        fail p.err_at_offset(off, .MalformedDtd, "NOTATION needs an external or public identifier")
+    }
+    if p.looking_at("SYSTEM") {
+        let mut_k: u64 = 0u64
+        while mut_k < 6u64 {
+            p.advance()
+            mut_k += 1u64
+        }
+        if !p.skip_s() {
+            fail p.err_at_offset(off, .MalformedDtd, "SYSTEM needs a system literal")
+        }
+        let _sys: str = p.read_system_literal()?
+    } else if p.looking_at("PUBLIC") {
+        let mut_k: u64 = 0u64
+        while mut_k < 6u64 {
+            p.advance()
+            mut_k += 1u64
+        }
+        if !p.skip_s() {
+            fail p.err_at_offset(off, .MalformedDtd, "PUBLIC needs a public identifier")
+        }
+        let _pub: str = p.read_pubid_literal()?
+        let had_s: bool = p.skip_s()
+        let nxt: u8 = p.peek() ?? 0u8
+        if had_s && (nxt == '"' || nxt == '\'') {
+            let _sys: str = p.read_system_literal()?
+        }
+    } else {
+        fail p.err_at_offset(off, .MalformedDtd, "expected SYSTEM or PUBLIC in NOTATION")
+    }
+    p.skip_s()
+    p.expect_byte('>', .MalformedDtd, "expected '>' to close NOTATION")?
+}

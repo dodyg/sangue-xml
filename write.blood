@@ -1,0 +1,250 @@
+/// XML serializer: writes a [[Document]] with escaping and generated
+/// namespace declarations. Not canonical XML (C14N).
+namespace sangue.xml
+
+priv struct WriteNsSave {
+    prefix: str,
+    had_old: bool,
+    old_uri: str,
+}
+
+priv struct WriteState {
+    ns: std.SecureMap<str, str>,
+    saves: Vec<WriteNsSave>,
+}
+
+priv fn WriteState.new() -> WriteState {
+    let ns: std.SecureMap<str, str> = std.SecureMap.with_key(hkey())
+    WriteState { ns, saves: [] }
+}
+
+priv fn WriteState.binding(s: WriteState, prefix: str) -> str {
+    let v: Option<str> = s.ns.get_cloned_str(prefix)
+    if v is .Some(u) { return u }
+    ""
+}
+
+priv fn WriteState.bind(mut s: WriteState, prefix: str, uri: str) {
+    let old: Option<str> = s.ns.get_cloned_str(prefix)
+    let had: bool = old is .Some(_)
+    let old_uri: str = ""
+    if old is .Some(o) {
+        old_uri = o
+    }
+    s.saves.push(WriteNsSave { prefix: prefix.clone(), had_old: had, old_uri })
+    if uri == "" {
+        let _ = s.ns.remove(prefix)
+    } else {
+        let k: str = prefix.clone()
+        let v: str = uri.clone()
+        s.ns.insert(move k, move v)
+    }
+}
+
+priv fn WriteState.restore(mut s: WriteState, target: u64) {
+    while s.saves.len() > target {
+        let last: u64 = s.saves.len() - 1u64
+        let prefix: str = s.saves[last].prefix.clone()
+        let had: bool = s.saves[last].had_old
+        let old_uri: str = s.saves[last].old_uri.clone()
+        s.saves.truncate(last)
+        if had {
+            let k: str = prefix.clone()
+            s.ns.insert(move k, move old_uri)
+        } else {
+            let _ = s.ns.remove(prefix)
+        }
+    }
+}
+
+priv fn push_escaped_text(mut out: str, v: str) {
+    let b: [u8] = v
+    let n: u64 = b.len
+    let i: u64 = 0u64
+    while i < n {
+        let c: u8 = b[i]
+        if c == '&' {
+            out.push("&amp;")
+            i += 1u64
+        } else if c == '<' {
+            out.push("&lt;")
+            i += 1u64
+        } else if c == '>' {
+            out.push("&gt;")
+            i += 1u64
+        } else if c == 0x0Du8 {
+            out.push("&#13;")
+            i += 1u64
+        } else {
+            let cp: u32 = scalar_at(b, i, n)
+            out.push_scalar(cp)
+            i += text_width(c)
+        }
+    }
+}
+
+priv fn push_escaped_attr(mut out: str, v: str) {
+    let b: [u8] = v
+    let n: u64 = b.len
+    let i: u64 = 0u64
+    while i < n {
+        let c: u8 = b[i]
+        if c == '&' {
+            out.push("&amp;")
+            i += 1u64
+        } else if c == '<' {
+            out.push("&lt;")
+            i += 1u64
+        } else if c == '>' {
+            out.push("&gt;")
+            i += 1u64
+        } else if c == '"' {
+            out.push("&quot;")
+            i += 1u64
+        } else if c == 0x09u8 {
+            out.push("&#9;")
+            i += 1u64
+        } else if c == 0x0Au8 {
+            out.push("&#10;")
+            i += 1u64
+        } else if c == 0x0Du8 {
+            out.push("&#13;")
+            i += 1u64
+        } else {
+            let cp: u32 = scalar_at(b, i, n)
+            out.push_scalar(cp)
+            i += text_width(c)
+        }
+    }
+}
+
+priv fn qualified_name(prefix: str, local: str) -> str {
+    if prefix == "" { return local.clone() }
+    let q: str = std.text.with_capacity(prefix.len() + local.len() + 1u64)
+    q.push(prefix)
+    q.push(":")
+    q.push(local)
+    q
+}
+
+priv fn WriteState.maybe_declare(mut s: WriteState, prefix: str, uri: str, mut out: str) {
+    if prefix == "xml" { return }
+    let cur: str = s.binding(prefix)
+    if cur == uri { return }
+    if prefix == "" {
+        if uri == "" {
+            out.push(" xmlns=\"\"")
+            s.bind("", "")
+        } else {
+            out.push(" xmlns=\"")
+            push_escaped_attr(mut out, uri)
+            out.push("\"")
+            s.bind("", uri)
+        }
+        return
+    }
+    if uri == "" { return }
+    out.push(" xmlns:")
+    out.push(prefix)
+    out.push("=\"")
+    push_escaped_attr(mut out, uri)
+    out.push("\"")
+    s.bind(prefix, uri)
+}
+
+priv fn WriteState.write_element(mut s: WriteState, mut out: str, doc: Document, id: NodeId) {
+    let n = doc.nodes[id.idx.to_u64()]
+    let save_len: u64 = s.saves.len()
+    let qn: str = qualified_name(n.prefix, n.local)
+    out.push("<")
+    out.push(qn)
+    s.maybe_declare(n.prefix, n.uri, mut out)
+    let ac: u64 = n.attr_len.to_u64()
+    let astart: u64 = n.attr_start.to_u64()
+    let i: u64 = 0u64
+    while i < ac {
+        let a = doc.attrs[astart + i]
+        if a.prefix != "" && a.uri != "" {
+            s.maybe_declare(a.prefix, a.uri, mut out)
+        }
+        out.push(" ")
+        out.push(qualified_name(a.prefix, a.local))
+        out.push("=\"")
+        push_escaped_attr(mut out, a.value)
+        out.push("\"")
+        i += 1u64
+    }
+    if n.first_child == 0u32 {
+        out.push("/>")
+    } else {
+        out.push(">")
+        let c: u32 = n.first_child
+        let mut_c: u32 = c
+        while mut_c != 0u32 {
+            s.write_node(mut out, doc, NodeId { idx: mut_c - 1u32 })
+            mut_c = doc.nodes[(mut_c - 1u32).to_u64()].next_sibling
+        }
+        out.push("</")
+        out.push(qn)
+        out.push(">")
+    }
+    s.restore(save_len)
+}
+
+priv fn WriteState.write_node(mut s: WriteState, mut out: str, doc: Document, id: NodeId) {
+    let kind: NodeKind = doc.nodes[id.idx.to_u64()].kind
+    if kind == .Element {
+        s.write_element(mut out, doc, id)
+        return
+    }
+    let v: str = doc.nodes[id.idx.to_u64()].value.clone()
+    if kind == .Text {
+        push_escaped_text(mut out, v)
+    } else if kind == .Comment {
+        out.push("<!--")
+        out.push(v)
+        out.push("-->")
+    } else if kind == .Pi {
+        out.push("<?")
+        out.push(doc.nodes[id.idx.to_u64()].local.clone())
+        if v.len() > 0u64 {
+            out.push(" ")
+            out.push(v)
+        }
+        out.push("?>")
+    } else if kind == .SkippedEntity {
+        out.push("&")
+        out.push(doc.nodes[id.idx.to_u64()].local.clone())
+        out.push(";")
+    }
+}
+
+/// Writes the whole document. Top-level nodes are the nodes with no parent.
+pub fn write_document(doc: Document, options: WriteOptions) -> str {
+    let out: str = std.text.with_capacity(64u64)
+    if options.declaration {
+        out.push("<?xml version=\"1.0\"?>")
+    }
+    let s: WriteState = WriteState.new()
+    // Collect top-level node ids first so views are not held across writes.
+    let top: Vec<NodeId> = []
+    let i: u64 = 0u64
+    while i < doc.nodes.len() {
+        if doc.nodes[i].parent == 0u32 {
+            top.push(NodeId { idx: i.to_u32() })
+        }
+        i += 1u64
+    }
+    let k: u64 = 0u64
+    while k < top.len() {
+        let id: NodeId = top[k]
+        let kind: NodeKind = doc.nodes[id.idx.to_u64()].kind
+        if kind == .Element {
+            s.write_element(mut out, doc, id)
+        } else {
+            s.write_node(mut out, doc, id)
+        }
+        k += 1u64
+    }
+    out
+}

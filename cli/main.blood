@@ -1,0 +1,253 @@
+/// Command-line interface for the sangue-xml library:
+///   sangue-xml check [PATH]
+///   sangue-xml format [PATH]
+///   sangue-xml bench <PATH> <ITERATIONS>
+namespace sangue.xml.cli
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        dispatch()
+    }
+}
+
+priv fn usage_error(message: str) needs { std.sys.Stdio } {
+    let line: str = std.text.with_capacity(96u64)
+    line.push("sangue-xml: ")
+    line.push(message)
+    std.sys.Stdio.eprintln(line)
+    std.sys.Stdio.eprintln("usage: sangue-xml check [PATH] | format [PATH] | bench <PATH> <ITERATIONS>")
+}
+
+priv fn usage() -> str {
+    "usage: sangue-xml check [PATH] | format [PATH] | bench <PATH> <ITERATIONS>"
+}
+
+priv fn dispatch() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } {
+    let args: Vec<str> = std.os.args()
+    if args.len() == 0u64 {
+        usage_error("missing command")
+        return 2u8
+    }
+    let cmd: view str = args[0]
+    if cmd == "check" { return cmd_check(args) }
+    if cmd == "format" { return cmd_format(args) }
+    if cmd == "bench" { return cmd_bench(args) }
+    if cmd == "--help" || cmd == "-h" || cmd == "help" {
+        std.sys.Stdio.write_out("${usage()}\n") ?? ()
+        return 0u8
+    }
+    if cmd == "--version" || cmd == "-V" {
+        std.sys.Stdio.write_out("sangue-xml 0.1.0\n") ?? ()
+        return 0u8
+    }
+    usage_error("unknown command")
+    2u8
+}
+
+/// Reads the file at `index`, or all of stdin when that argument is absent.
+priv fn read_bytes(args: Vec<str>, index: u64) -> Option<Vec<u8>> needs { std.sys.Fs, std.sys.Stdio } {
+    if args.len() > index {
+        let path = args[index]
+        let bytes: Vec<u8> = try {
+            std.sys.Fs.read(path)?
+        } catch {
+            std.sys.IoError { .. } => {
+                let line: str = std.text.with_capacity(96u64)
+                line.push("sangue-xml: ")
+                line.push(path)
+                line.push(": failed to read file")
+                std.sys.Stdio.eprintln(line)
+                return .None
+            }
+        }
+        return .Some(bytes)
+    }
+    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(65536u64)
+    loop {
+        let n: u64 = try {
+            std.sys.Stdio.read_in(mut buf)?
+        } catch {
+            std.sys.IoError { .. } => {
+                std.sys.Stdio.eprintln("sangue-xml: failed to read standard input")
+                return .None
+            }
+        }
+        if n == 0u64 { break }
+    }
+    .Some(std.bytes.Bytes.into_vec(move buf))
+}
+
+priv fn print_parse_error(args: Vec<str>, index: u64, e: sangue.xml.Error) needs { std.sys.Stdio } {
+    let line: str = std.text.with_capacity(160u64)
+    line.push("sangue-xml: ")
+    if args.len() > index { line.push(args[index]) } else { line.push("<stdin>") }
+    line.push(":")
+    line.push_u64(e.line)
+    line.push(":")
+    line.push_u64(e.column)
+    line.push(": error: ")
+    line.push(e.message)
+    std.sys.Stdio.eprintln(line)
+}
+
+priv fn write_stdout(text: str) -> bool needs { std.sys.Stdio } {
+    try {
+        std.sys.Stdio.write_out(text)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+priv fn cmd_check(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    if args.len() > 2u64 {
+        usage_error("check takes at most one PATH")
+        return 2u8
+    }
+    let bytes_opt: Option<Vec<u8>> = read_bytes(args, 1u64)
+    if bytes_opt is .None { return 1u8 }
+    let bytes: Vec<u8> = bytes_opt ?? []
+    let doc: sangue.xml.Document = try {
+        sangue.xml.parse_bytes(bytes.view_of())?
+    } catch {
+        e => {
+            print_parse_error(args, 1u64, e)
+            return 1u8
+        }
+    }
+    let line: str = std.text.with_capacity(48u64)
+    line.push("ok ")
+    line.push_u64(doc.node_count())
+    line.push(" ")
+    line.push_u64(doc.element_count())
+    line.push(" ")
+    line.push_u64(doc.attribute_count())
+    line.push("\n")
+    if !write_stdout(line) {
+        std.sys.Stdio.eprintln("sangue-xml: failed to write output")
+        return 1u8
+    }
+    0u8
+}
+
+priv fn cmd_format(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    if args.len() > 2u64 {
+        usage_error("format takes at most one PATH")
+        return 2u8
+    }
+    let bytes_opt: Option<Vec<u8>> = read_bytes(args, 1u64)
+    if bytes_opt is .None { return 1u8 }
+    let bytes: Vec<u8> = bytes_opt ?? []
+    let doc: sangue.xml.Document = try {
+        sangue.xml.parse_bytes(bytes.view_of())?
+    } catch {
+        e => {
+            print_parse_error(args, 1u64, e)
+            return 1u8
+        }
+    }
+    let text: str = sangue.xml.write_with(doc, sangue.xml.WriteOptions { declaration: true })
+    if !write_stdout(text) {
+        std.sys.Stdio.eprintln("sangue-xml: failed to write output")
+        return 1u8
+    }
+    0u8
+}
+
+/// O(1) probe of a parsed document so the optimizer cannot discard parse work.
+priv fn probe_doc(doc: sangue.xml.Document) -> u64 {
+    let n: u64 = doc.node_count()
+    let h: u64 = n
+    if n > 0u64 {
+        h.wrapping_add(doc.element_count())
+            .wrapping_add(doc.attribute_count())
+            .wrapping_add(doc.skipped_entity_count())
+    } else {
+        h
+    }
+}
+
+priv fn cmd_bench(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    if args.len() != 3u64 {
+        usage_error("bench needs <PATH> <ITERATIONS>")
+        return 2u8
+    }
+    let iters: u64 = try {
+        std.num.parse_u64(args[2])?
+    } catch {
+        std.Malformed { .. } => {
+            usage_error("ITERATIONS must be a non-negative integer")
+            return 2u8
+        }
+        std.Overflow {} => {
+            usage_error("ITERATIONS is too large")
+            return 2u8
+        }
+    }
+    let bytes_opt: Option<Vec<u8>> = read_bytes(args, 1u64)
+    if bytes_opt is .None { return 1u8 }
+    let bytes: Vec<u8> = bytes_opt ?? []
+    let warm: sangue.xml.Document = try {
+        sangue.xml.parse_bytes(bytes.view_of())?
+    } catch {
+        e => {
+            print_parse_error(args, 1u64, e)
+            return 1u8
+        }
+    }
+    let src: str = try {
+        std.text.from_utf8_slice(bytes.view_of())?
+    } catch {
+        std.Malformed { .. } => {
+            std.sys.Stdio.eprintln("sangue-xml: bench needs UTF-8 input")
+            return 1u8
+        }
+    }
+    let psum: u64 = 0u64
+    let parse_t0: u64 = std.perf.now_ns()
+    let i: u64 = 0u64
+    while i < iters {
+        let doc: sangue.xml.Document = try {
+            sangue.xml.parse(src)?
+        } catch {
+            e2 => {
+                print_parse_error(args, 1u64, e2)
+                return 1u8
+            }
+        }
+        psum = psum.wrapping_add(probe_doc(doc))
+        i += 1u64
+    }
+    let parse_ns: u64 = std.perf.now_ns() - parse_t0
+    let _ = std.u64.black_box(psum)
+    let wsum: u64 = 0u64
+    let write_t0: u64 = std.perf.now_ns()
+    let j: u64 = 0u64
+    while j < iters {
+        let out: str = sangue.xml.write(warm)
+        let len: u64 = out.len()
+        wsum = wsum.wrapping_add(len)
+        if len > 0u64 {
+            wsum = wsum.wrapping_add(out.byte(0).to_u64())
+            wsum = wsum.wrapping_add(out.byte(len - 1u64).to_u64())
+        }
+        j += 1u64
+    }
+    let write_ns: u64 = std.perf.now_ns() - write_t0
+    let _ = std.u64.black_box(wsum)
+    let line: str = std.text.with_capacity(96u64)
+    line.push("parse_ns=")
+    line.push_u64(parse_ns)
+    line.push(" write_ns=")
+    line.push_u64(write_ns)
+    line.push(" nodes=")
+    line.push_u64(warm.node_count())
+    line.push(" bytes=")
+    line.push_u64(bytes.len())
+    line.push("\n")
+    if !write_stdout(line) {
+        std.sys.Stdio.eprintln("sangue-xml: failed to write output")
+        return 1u8
+    }
+    0u8
+}
