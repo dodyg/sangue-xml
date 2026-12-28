@@ -1,0 +1,201 @@
+/// Unit tests for the XML parser, document tree, and writer.
+namespace sangue.xml
+
+priv fn parse_err_option(src: str) -> Option<Error> {
+    try {
+        let _ = parse(src)?
+        .None
+    } catch {
+        e => .Some(e)
+    }
+}
+
+priv fn parse_err_code(src: str) -> ErrorCode {
+    let maybe: Option<Error> = parse_err_option(src)
+    if maybe is .Some(e) {
+        return e.code
+    }
+    ErrorCode.MalformedTag
+}
+
+priv fn root_of(d: Document) -> NodeId {
+    let r: Option<NodeId> = d.root()
+    r ?? NodeId { idx: 0u32 }
+}
+
+test "parses a minimal element" {
+    let doc: Document = parse("<root/>")?
+    assert doc.node_count() == 1u64
+    assert doc.element_count() == 1u64
+    let r = root_of(doc)
+    assert doc.kind(r) is .Element
+    assert doc.local_name(r) == "root"
+    assert doc.namespace_uri(r) == ""
+    assert doc.attr_count(r) == 0u64
+    assert doc.first_child(r) is .None
+}
+
+test "parses attributes, text, comments, PIs, and CDATA" {
+    let src = "<root id=\"1\" name='two'><!-- c --><child>a &amp; b<![CDATA[ <raw> ]]></child><?pi data?></root>"
+    let doc: Document = parse(src)?
+    let r = root_of(doc)
+    assert doc.attr(r, "id") is .Some(v0) && v0 == "1"
+    assert doc.attr(r, "name") is .Some(v1) && v1 == "two"
+    assert doc.attr_count(r) == 2u64
+    assert doc.child_count(r) == 3u64
+    let c = doc.child_at(r, 0u64) ?? NodeId { idx: 0u32 }
+    assert doc.kind(c) is .Comment
+    assert doc.value(c) == " c "
+    let child = doc.child_at(r, 1u64) ?? NodeId { idx: 0u32 }
+    assert doc.kind(child) is .Element
+    assert doc.local_name(child) == "child"
+    assert doc.text(child) == "a & b <raw> "
+    let pi = doc.child_at(r, 2u64) ?? NodeId { idx: 0u32 }
+    assert doc.kind(pi) is .Pi
+    assert doc.local_name(pi) == "pi"
+    assert doc.value(pi) == "data"
+}
+
+test "writes elements, attributes, and escapes values" {
+    let doc: Document = parse("<a x=\"1 &amp; 2\" y='&lt;tag&gt;'><b>hi &amp; bye</b><!--c--></a>")?
+    assert write(doc) == "<a x=\"1 &amp; 2\" y=\"&lt;tag&gt;\"><b>hi &amp; bye</b><!--c--></a>"
+}
+
+test "round-trips through write and parse" {
+    let doc: Document = parse("<a x=\"1 &amp; 2\" y=\"&lt;tag&gt;\"><b>hi &amp; bye</b><!--c--><?p q?></a>")?
+    let out: str = write(doc)
+    let doc2: Document = parse(out)?
+    assert write(doc2) == out
+    let r = root_of(doc2)
+    assert doc2.attr(r, "x") is .Some(v) && v == "1 & 2"
+    assert doc2.text(doc2.child_at(r, 0u64) ?? NodeId { idx: 0u32 }) == "hi & bye"
+}
+
+test "xml declaration and standalone parse" {
+    let doc: Document = parse("<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?><a/>")?
+    assert doc.local_name(root_of(doc)) == "a"
+    assert parse_err_option("<?xml version=\"1.0\"?><a/>") is .None
+    assert parse_err_code("<?xml encoding=\"UTF-8\"?><a/>") is .InvalidDecl
+    assert parse_err_code("<?xml version=\"2.0\"?><a/>") is .UnsupportedVersion
+    assert parse_err_code(" <?xml version=\"1.0\"?><a/>") is .MalformedPi
+}
+
+test "character references and predefined entities" {
+    let doc: Document = parse("<a>&#65;&#x42;&lt;&gt;&amp;&apos;&quot;</a>")?
+    assert doc.text(root_of(doc)) == "AB<>&'\""
+    assert parse_err_code("<a>&#0;</a>") is .InvalidChar
+    assert parse_err_code("<a>&#x110000;</a>") is .InvalidChar
+    assert parse_err_code("<a>&#x;</a>") is .InvalidReference
+    assert parse_err_code("<a>&#X41;</a>") is .InvalidReference
+    assert parse_err_code("<a>&bogus;</a>") is .UndeclaredEntity
+}
+
+test "well-formedness errors" {
+    assert parse_err_code("<a>") is .MismatchedTag
+    assert parse_err_code("<a></b>") is .MismatchedTag
+    assert parse_err_code("<a></a><b/>") is .MultipleRootElements
+    assert parse_err_code("") is .NoRootElement
+    assert parse_err_code("text") is .MalformedTag
+    assert parse_err_code("<a/>text") is .ContentAfterRoot
+    assert parse_err_code("<a x=\"1\" x=\"2\"/>") is .DuplicateAttribute
+    assert parse_err_code("<a x=\"1\"y=\"2\"/>") is .MalformedTag
+    assert parse_err_code("<a x=1/>") is .MalformedAttribute
+    assert parse_err_code("<a><!-- -- --></a>") is .MalformedComment
+    assert parse_err_code("<a><!-- x ---></a>") is .MalformedComment
+    assert parse_err_code("<a>]]></a>") is .MalformedCdata
+    assert parse_err_code("<a><![CDATA[x</a>") is .MalformedCdata
+    assert parse_err_code("<a><?xml version=\"1.0\"?></a>") is .MalformedPi
+    assert parse_err_code("<!DOCTYPE a><a/></a>") is .MultipleRootElements
+}
+
+test "namespaces resolve elements and attributes" {
+    let src = "<r xmlns=\"urn:def\" xmlns:p=\"urn:p\" p:x=\"1\" x=\"2\"><c xml:lang=\"en\"/></r>"
+    let doc: Document = parse(src)?
+    let r = root_of(doc)
+    assert doc.local_name(r) == "r"
+    assert doc.namespace_uri(r) == "urn:def"
+    assert doc.prefix(r) == ""
+    assert doc.attr_ns(r, "urn:p", "x") is .Some(v) && v == "1"
+    assert doc.attr_ns(r, "", "x") is .Some(v2) && v2 == "2"
+    assert doc.attr(r, "x") is .Some(v3) && v3 == "1"
+    let c = doc.first_child(r) ?? NodeId { idx: 0u32 }
+    assert doc.namespace_uri(c) == "urn:def"
+    assert doc.attr_ns(c, "http://www.w3.org/XML/1998/namespace", "lang") is .Some(v4) && v4 == "en"
+}
+
+test "namespace constraints" {
+    assert parse_err_code("<p:a/>") is .UndeclaredPrefix
+    assert parse_err_code("<a xmlns:p=\"u\" xmlns:q=\"u\" p:x=\"1\" q:x=\"2\"/>") is .DuplicateExpandedAttribute
+    assert parse_err_code("<a xmlns:p=\"\"/>") is .InvalidNamespace
+    assert parse_err_code("<a xmlns:xml=\"urn:wrong\"/>") is .InvalidNamespace
+    assert parse_err_code("<a xmlns:xmlns=\"urn:u\"/>") is .ReservedPrefix
+    assert parse_err_code("<a xmlns:p=\"http://www.w3.org/XML/1998/namespace\"/>") is .InvalidNamespace
+    assert parse_err_code("<a xmlns=\"http://www.w3.org/2000/xmlns/\"/>") is .InvalidNamespace
+    assert parse_err_code("<a:b:c/>") is .InvalidName
+    assert parse_err_option("<a xmlns=\"u\"><b xmlns=\"\"/></a>") is .None
+}
+
+test "attribute value normalization and defaults from DTD" {
+    let dtd = "<!DOCTYPE a [<!ELEMENT a EMPTY><!ATTLIST a x CDATA \"d e\" y NMTOKENS \"  one   two  \">]>"
+    let doc: Document = parse("${dtd}<a/>")?
+    let r = root_of(doc)
+    assert doc.attr(r, "x") is .Some(vx) && vx == "d e"
+    assert doc.attr(r, "y") is .Some(vy) && vy == "one two"
+    let doc2: Document = parse("${dtd}<a x=\"a&#9;b\tc\" y=\" p  q \"/>")?
+    let r2 = root_of(doc2)
+    assert doc2.attr(r2, "x") is .Some(vx2) && vx2 == "a\tb c"
+    assert doc2.attr(r2, "y") is .Some(vy2) && vy2 == "p q"
+}
+
+test "internal entities expand text and markup" {
+    let src = "<!DOCTYPE a [<!ENTITY e \"hello &amp; bye\"><!ENTITY m \"<b>bold</b>\">]><a>&e; &m;</a>"
+    let doc: Document = parse(src)?
+    let r = root_of(doc)
+    assert doc.text(r) == "hello & bye "
+    assert doc.element_count() == 2u64
+    let child = doc.find("b")[0]
+    assert doc.text(child) == "bold"
+}
+
+test "entity errors and budgets" {
+    assert parse_err_code("<!DOCTYPE a [<!ENTITY e \"&e;\">]><a>&e;</a>") is .RecursiveEntity
+    assert parse_err_code("<!DOCTYPE a [<!ENTITY e \"&#60;\"><!ATTLIST a x CDATA \"&e;\">]><a/>") is .MalformedAttribute
+}
+
+test "external entities notify or forbid" {
+    let src = "<!DOCTYPE a [<!ENTITY ext SYSTEM \"http://example.com/x\">]><a>&ext;</a>"
+    let doc: Document = parse(src)?
+    assert doc.skipped_entity_count() == 1u64
+    let r = root_of(doc)
+    let n = doc.first_child(r) ?? NodeId { idx: 0u32 }
+    assert doc.kind(n) is .SkippedEntity
+    assert doc.local_name(n) == "ext"
+    assert write(doc) == "<a>&ext;</a>"
+    try {
+        let _ = parse_with(src, Options { external_entities: .Forbid })?
+        assert false
+    } catch {
+        e => assert e.code is .ExternalEntityForbidden
+    }
+}
+
+test "limits" {
+    try {
+        let _ = parse_with("<a><b><c/></b></a>", Options { max_depth: 2u32 })?
+        assert false
+    } catch {
+        e => assert e.code is .LimitExceeded
+    }
+    try {
+        let _ = parse_with("<a x=\"1\" y=\"2\"/>", Options { max_attributes_per_element: 1u32 })?
+        assert false
+    } catch {
+        e2 => assert e2.code is .LimitExceeded
+    }
+    try {
+        let _ = parse_with("<a/>", Options { max_input_bytes: 3u32 })?
+        assert false
+    } catch {
+        e3 => assert e3.code is .LimitExceeded
+    }
+}

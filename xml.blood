@@ -1,0 +1,47 @@
+/// Public entry points for the sangue.xml parser and writer.
+namespace sangue.xml
+
+/// Parses an XML 1.0 document from UTF-8 text.
+///
+/// The text may contain a UTF-8 BOM, CRLF/CR line endings, a declared
+/// US-ASCII or ISO-8859-1 encoding, and the full non-validating XML 1.0 +
+/// Namespaces 1.0 syntax (including the internal DTD subset).
+pub fn parse(src: str) -> Document fails { Error } {
+    let d: Document = parse_with(src, Options {})?
+    d
+}
+
+/// Parses an XML 1.0 document from bytes. UTF-8, UTF-16 (LE/BE, with or
+/// without a BOM), US-ASCII, and ISO-8859-1 are supported; other encodings
+/// fail with `UnsupportedEncoding`.
+pub fn parse_bytes(bytes: [u8]) -> Document fails { Error } {
+    let d: Document = parse_bytes_with(bytes, Options {})?
+    d
+}
+
+/// Parses an XML 1.0 document from UTF-8 text with custom limits.
+pub fn parse_with(src: str, options: Options) -> Document fails { Error } {
+    let bytes: [u8] = src
+    let d: Document = parse_bytes_with(bytes, options)?
+    d
+}
+
+/// Parses an XML 1.0 document from bytes with custom limits.
+pub fn parse_bytes_with(bytes: [u8], options: Options) -> Document fails { Error } {
+    if bytes.len() > options.max_input_bytes.to_u64() {
+        fail error_at(bytes.len(), 1u64, 1u64, .LimitExceeded { limit: .InputBytes }, "input is larger than max_input_bytes")
+    }
+    let norm: Normalized = normalize(bytes, options)?
+    let d: Document = parse_normalized(move norm, options)?
+    d
+}
+
+/// Serializes a document back to XML text (no XML declaration by default).
+pub fn write(doc: Document) -> str {
+    write_with(doc, WriteOptions {})
+}
+
+/// Serializes a document back to XML text with options.
+pub fn write_with(doc: Document, options: WriteOptions) -> str {
+    write_document(doc, options)
+}
