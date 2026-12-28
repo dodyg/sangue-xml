@@ -199,3 +199,96 @@ test "limits" {
         e3 => assert e3.code is .LimitExceeded
     }
 }
+
+test "parse_bytes handles utf-16 and iso-8859-1" {
+    let le: [u8] = [
+        0xFFu8, 0xFEu8, 0x3Cu8, 0x00u8, 0x61u8, 0x00u8, 0x3Eu8, 0x00u8,
+        0xE9u8, 0x00u8, 0x3Cu8, 0x00u8, 0x2Fu8, 0x00u8, 0x61u8, 0x00u8, 0x3Eu8, 0x00u8,
+    ]
+    let d: Document = parse_bytes(le)?
+    assert d.text(root_of(d)) == "é"
+
+    let latin: Vec<u8> = []
+    latin.push_str("<?xml version=\"1.0\" encoding=\"ISO-8859-1\"?><a>")
+    latin.push(0xE9u8)
+    latin.push_str("</a>")
+    let d2: Document = parse_bytes(latin.view_of())?
+    assert d2.text(root_of(d2)) == "é"
+}
+
+test "prolog and epilog comments and PIs are preserved" {
+    let doc: Document = parse("<?xml version=\"1.0\"?><!--before--><?style x?><a/><!--after-->")?
+    assert doc.node_count() == 4u64
+    assert doc.kind(NodeId { idx: 0u32 }) is .Comment
+    assert doc.kind(NodeId { idx: 1u32 }) is .Pi
+    assert doc.local_name(root_of(doc)) == "a"
+    assert write(doc) == "<!--before--><?style x?><a/><!--after-->"
+}
+
+test "positions track lines and scalar columns" {
+    let doc: Document = parse("<a>\n  <b/>é</a>")?
+    let b = doc.find("b")[0]
+    let pos: Position = doc.position(b)
+    assert pos.line == 2u64
+    assert pos.column == 3u64
+    let r = root_of(doc)
+    assert doc.position(r).line == 1u64
+    assert doc.position(r).column == 1u64
+}
+
+test "parameter entities and general entities in the internal subset" {
+    let src = "<!DOCTYPE a [<!ENTITY % defs \"<!ENTITY greet 'hi'>\">%defs;<!ATTLIST a g CDATA 'x'>]><a g='y'>&greet;</a>"
+    let doc: Document = parse(src)?
+    let r = root_of(doc)
+    assert doc.text(r) == "hi"
+    assert doc.attr(r, "g") is .Some(v) && v == "y"
+    assert parse_err_code("<!DOCTYPE a [<!ENTITY % a \"&#37;a;\">%a;]><a/>") is .RecursiveEntity
+    assert parse_err_code("<!DOCTYPE a [<!ENTITY % bad \"%bad;\">]><a/>") is .MalformedDtd
+    assert parse_err_code("<!DOCTYPE a [<!ATTLIST a x CDATA \"&later;\"><!ENTITY later \"v\">]><a/>") is .UndeclaredEntity
+}
+
+test "external subset is not fetched and respects Forbid" {
+    let doc: Document = parse("<!DOCTYPE a SYSTEM \"a.dtd\"><a/>")?
+    assert doc.local_name(root_of(doc)) == "a"
+    try {
+        let _ = parse_with("<!DOCTYPE a SYSTEM \"a.dtd\"><a/>", Options { external_entities: .Forbid })?
+        assert false
+    } catch {
+        e => assert e.code is .ExternalEntityForbidden
+    }
+    let doc2: Document = parse("<!DOCTYPE a SYSTEM \"a.dtd\" [<!ENTITY e \"local\">]><a>&e;&other;</a>")?
+    assert doc2.text(root_of(doc2)) == "local"
+    assert doc2.skipped_entity_count() == 1u64
+}
+
+test "writer regenerates namespaces and escapes control whitespace" {
+    let src = "<p:r xmlns:p=\"urn:p\" xmlns=\"urn:d\" p:a=\"1\"><c/></p:r>"
+    let doc: Document = parse(src)?
+    let out: str = write(doc)
+    let doc2: Document = parse(out)?
+    let r = root_of(doc2)
+    assert doc2.local_name(r) == "r"
+    assert doc2.prefix(r) == "p"
+    assert doc2.namespace_uri(r) == "urn:p"
+    assert doc2.attr_ns(r, "urn:p", "a") is .Some(v) && v == "1"
+    let c = doc2.first_child(r) ?? NodeId { idx: 0u32 }
+    assert doc2.namespace_uri(c) == "urn:d"
+    let doc3: Document = parse("<a x=\"a&#9;b&#10;c\"><t>\u{1F600}</t></a>")?
+    let out3: str = write(doc3)
+    let doc4: Document = parse(out3)?
+    assert doc4.attr(root_of(doc4), "x") is .Some(v3) && v3 == "a\tb\nc"
+    assert doc4.text(doc4.find("t")[0]) == "\u{1F600}"
+}
+
+test "doctype grammar errors" {
+    assert parse_err_code("<!DOCTYPE><a/>") is .MalformedDoctype
+    assert parse_err_code("<!DOCTYPE a><a/><!DOCTYPE b><b/>") is .MultipleRootElements
+    assert parse_err_code("<!DOCTYPE a SYSTEM \"a#b\"><a/>") is .MalformedDtd
+    assert parse_err_code("<!DOCTYPE a [<!BOGUS>]><a/>") is .MalformedDtd
+    assert parse_err_code("<!DOCTYPE a [<!ELEMENT a (b,c|d)>]><a/>") is .MalformedDtd
+    assert parse_err_option("<!DOCTYPE a [<!ELEMENT a (b|c)>]><a/>") is .None
+    assert parse_err_code("<!DOCTYPE a [<!ELEMENT a (#PCDATA|b)>]><a/>") is .MalformedDtd
+    assert parse_err_option("<!DOCTYPE a [<!ELEMENT a (#PCDATA|b)*><!ELEMENT b EMPTY>]><a/>") is .None
+    assert parse_err_code("<!DOCTYPE a [<!ATTLIST a x BOGUS #IMPLIED>]><a/>") is .MalformedDtd
+    assert parse_err_option("<!DOCTYPE a [<!NOTATION n SYSTEM 'x'>]><a/>") is .None
+}

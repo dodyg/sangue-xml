@@ -1,9 +1,39 @@
-/// Small runnable examples of using sangue-xml.
+/// Small runnable example of using sangue-xml.
 namespace sangue.xml.examples
 
 pub fn main() -> u8 {
     provide { std.sys.Host } {
-        std.sys.Stdio.write_out("sangue-xml examples: run `blood run sangue.xml.examples.main`\n") ?? ()
-        0u8
+        run()
     }
+}
+
+priv fn run() -> u8 needs { std.sys.Stdio } {
+    let src: str = "<?xml version=\"1.0\"?><catalog xmlns='urn:demo'><item id='1'>Hello &amp; welcome</item></catalog>"
+    let doc: sangue.xml.Document = try {
+        sangue.xml.parse(src)?
+    } catch {
+        e => {
+            let msg: str = std.text.with_capacity(64u64)
+            msg.push("error: ")
+            msg.push(e.message)
+            std.sys.Stdio.eprintln(msg)
+            return 1u8
+        }
+    }
+    let .Some(root) = doc.root() else { return 1u8 }
+    let name: sangue.xml.QName = doc.name(root)
+    let line: str = std.text.with_capacity(96u64)
+    line.push("root is ")
+    line.push(name.local)
+    line.push(" in ")
+    line.push(name.uri)
+    line.push(", children: ")
+    line.push_u64(doc.child_count(root))
+    std.sys.Stdio.write_out(line) ?? ()
+    std.sys.Stdio.write_out("\n") ?? ()
+    for item in doc.find("item") {
+        std.sys.Stdio.write_out(doc.text(item)) ?? ()
+        std.sys.Stdio.write_out("\n") ?? ()
+    }
+    0u8
 }

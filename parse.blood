@@ -507,15 +507,6 @@ priv fn Parser.parse_ref_bytes(p: Parser, b: [u8], start: u64, limit: u64, at: u
     RefParse { kind: 2u8, ch: 0u32, name, next: end + 1u64 }
 }
 
-priv fn lookup_predefined(name: str) -> Option<u32> {
-    if name == "lt" { return .Some(0x3Cu32) }
-    if name == "gt" { return .Some(0x3Eu32) }
-    if name == "amp" { return .Some(0x26u32) }
-    if name == "apos" { return .Some(0x27u32) }
-    if name == "quot" { return .Some(0x22u32) }
-    .None
-}
-
 // ---------- comments, PIs, CDATA, XML declaration ----------
 
 priv fn Parser.parse_comment(mut p: Parser) -> (str, u64) fails { Error } {
@@ -816,16 +807,6 @@ priv fn Parser.expand_att_entity(mut p: Parser, eidx: u32, depth: u32, mut out: 
             i = r.next
             if r.kind == 1u8 {
                 out.push_scalar(r.ch)
-            } else if r.name == "lt" {
-                out.push_scalar(0x3Cu32)
-            } else if r.name == "gt" {
-                out.push_scalar(0x3Eu32)
-            } else if r.name == "amp" {
-                out.push_scalar(0x26u32)
-            } else if r.name == "apos" {
-                out.push_scalar(0x27u32)
-            } else if r.name == "quot" {
-                out.push_scalar(0x22u32)
             } else {
                 let child: Option<u32> = p.lookup_entity(r.name)
                 let child_idx: u32 = child ?? 0u32
@@ -869,16 +850,6 @@ priv fn Parser.normalize_att_raw(mut p: Parser, raw: str, non_cdata: bool) -> st
             i = r.next
             if r.kind == 1u8 {
                 out.push_scalar(r.ch)
-            } else if r.name == "lt" {
-                out.push_scalar(0x3Cu32)
-            } else if r.name == "gt" {
-                out.push_scalar(0x3Eu32)
-            } else if r.name == "amp" {
-                out.push_scalar(0x26u32)
-            } else if r.name == "apos" {
-                out.push_scalar(0x27u32)
-            } else if r.name == "quot" {
-                out.push_scalar(0x22u32)
             } else {
                 let found: Option<u32> = p.lookup_entity(r.name)
                 if found is .None {
@@ -1248,14 +1219,6 @@ priv fn Parser.parse_content(mut p: Parser) fails { Error } {
                 }
                 continue
             }
-            let pre: Option<u32> = lookup_predefined(r.name)
-            if pre is .Some(cp) {
-                text.push_scalar(cp)
-                if text.len() > p.opts.max_token_bytes.to_u64() {
-                    fail p.err_at_offset(at, .LimitExceeded { limit: .TokenBytes }, "text is longer than max_token_bytes")
-                }
-                continue
-            }
             p.flush_text(mut text)?
             let found: Option<u32> = p.lookup_entity(r.name)
             if found is .None {
@@ -1438,7 +1401,7 @@ priv struct AttrDecl {
     name: str,
     non_cdata: bool,
     has_default: bool,
-    default_raw: str,
+    default_value: str,
 }
 
 priv struct ElemDecls {
@@ -1507,8 +1470,7 @@ priv fn Parser.apply_defaults(mut p: Parser, elem_raw: str, mut raw_attrs: Vec<R
     while i < count {
         let dname: str = p.elem_decls[ei].attrs[i].name.clone()
         let hasdef: bool = p.elem_decls[ei].attrs[i].has_default
-        let nonc: bool = p.elem_decls[ei].attrs[i].non_cdata
-        let draw: str = p.elem_decls[ei].attrs[i].default_raw.clone()
+        let dval: str = p.elem_decls[ei].attrs[i].default_value.clone()
         if hasdef {
             let present: bool = false
             let j: u64 = 0u64
@@ -1524,8 +1486,7 @@ priv fn Parser.apply_defaults(mut p: Parser, elem_raw: str, mut raw_attrs: Vec<R
                     fail p.err(.LimitExceeded { limit: .Attributes }, "too many attributes on an element (with defaults)")
                 }
                 let at: u64 = p.abs_here()
-                let val: str = p.normalize_att_raw(draw, nonc)?
-                raw_attrs.push(RawAttr { name: dname, value: val, offset: at })
+                raw_attrs.push(RawAttr { name: dname, value: dval, offset: at })
             }
         }
         i += 1u64
@@ -1551,6 +1512,9 @@ priv fn Parser.parse_doctype(mut p: Parser) fails { Error } {
     if had_s && (p.looking_at("SYSTEM") || p.looking_at("PUBLIC")) {
         p.parse_external_id()?
         p.saw_external_subset = true
+        if p.opts.external_entities == .Forbid {
+            fail p.err_at_offset(off, .ExternalEntityForbidden, "external DTD subsets are forbidden by options")
+        }
         p.skip_s()
     }
     if (p.peek() ?? 0u8) == '[' {
@@ -1834,12 +1798,14 @@ priv fn Parser.declare_entity(mut p: Parser, name: str, kind: u8, value: str, at
     let is_pe: bool = kind == ENT_INTERNAL_PE || kind == ENT_EXTERNAL_PE
     let pre: Option<u32> = predefined_char(name)
     if pre is .Some(want) && !is_pe {
-        if kind != ENT_INTERNAL {
-            fail p.err_at_offset(at, .MalformedDtd, "predefined entity must be declared as an internal entity")
-        }
-        let got: Option<u32> = single_char_ref_value(value)
-        if got is .None || (got ?? 0u32) != want {
-            fail p.err_at_offset(at, .MalformedDtd, "predefined entity declaration must be its single-character character reference")
+        if name == "lt" || name == "amp" {
+            if kind != ENT_INTERNAL {
+                fail p.err_at_offset(at, .MalformedDtd, "predefined entity must be declared as an internal entity")
+            }
+            let got: Option<u32> = single_char_ref_value(value)
+            if got is .None || (got ?? 0u32) != want {
+                fail p.err_at_offset(at, .MalformedDtd, "predefined entity declaration must be its single-character character reference")
+            }
         }
         return
     }
@@ -1965,33 +1931,9 @@ priv fn Parser.parse_entity_value(mut p: Parser) -> str fails { Error } {
             return out
         }
         if c == 0x25u8 {
-            // Parameter entity reference inside a literal entity value.
-            let at: u64 = p.abs_at(i)
-            let i2: u64 = i + 1u64
-            let end: u64 = scan_name_bytes(d, i2, n)
-            if end == i2 || end >= n || d[end] != ';' {
-                fail p.err_at_offset(at, .MalformedDtd, "malformed parameter entity reference")
-            }
-            let pname: str = utf8_copy(d, i2, end)?
-            let found: Option<u32> = p.lookup_pe(pname)
-            if found is .None {
-                if p.external_decls_possible() && p.standalone != 1u8 {
-                    fail p.err_at_offset(at, .UndeclaredEntity, "parameter entity in an entity value is not declared")
-                }
-                fail p.err_at_offset(at, .UndeclaredEntity, "parameter entity is not declared")
-            }
-            let eidx: u32 = found ?? 0u32
-            let kind: u8 = p.entities[eidx.to_u64()].kind
-            if kind != ENT_INTERNAL_PE {
-                fail p.err_at_offset(at, .MalformedDtd, "external parameter entity cannot be included in an entity value")
-            }
-            let pv: str = p.entities[eidx.to_u64()].value.clone()
-            out.push(pv)
-            i = end + 1u64
-            if out.len() > p.opts.max_token_bytes.to_u64() {
-                fail p.err_at_offset(at, .LimitExceeded { limit: .TokenBytes }, "entity value is longer than max_token_bytes")
-            }
-            continue
+            // WFC PEs in Internal Subset: parameter-entity references must not
+            // occur within markup declarations in the internal subset.
+            fail p.err_at_local(i, .MalformedDtd, "parameter entity reference is not allowed within a declaration in the internal subset")
         }
         if c == 0x26u8 {
             let at: u64 = p.abs_at(i)
@@ -2176,7 +2118,7 @@ priv fn Parser.validate_attvalue_syntax(p: Parser, raw: str, at: u64) fails { Er
     }
 }
 
-priv fn Parser.add_attr_decl(mut p: Parser, ei: u32, name: str, non_cdata: bool, has_default: bool, default_raw: str) {
+priv fn Parser.add_attr_decl(mut p: Parser, ei: u32, name: str, non_cdata: bool, has_default: bool, default_value: str) {
     let existing: Option<u32> = p.elem_decls[ei.to_u64()].map.get_cloned_str(name)
     if existing is .Some(_) { return }
     let idx: u32 = p.elem_decls[ei.to_u64()].attrs.len().to_u32()
@@ -2184,7 +2126,7 @@ priv fn Parser.add_attr_decl(mut p: Parser, ei: u32, name: str, non_cdata: bool,
         name: name.clone(),
         non_cdata,
         has_default,
-        default_raw: default_raw.clone(),
+        default_value: default_value.clone(),
     })
     let k: str = name.clone()
     p.elem_decls[ei.to_u64()].map.insert(move k, move idx)
@@ -2247,8 +2189,10 @@ priv fn Parser.parse_attlist_decl(mut p: Parser) fails { Error } {
             }
             let raw: str = p.read_att_literal_raw()?
             p.validate_attvalue_syntax(raw, off)?
+            // XML 1.0 §5.1: normalize and expand the default value when the
+            // declaration is read, using the entities declared so far.
+            default_raw = p.normalize_att_raw(raw, non_cdata)?
             has_default = true
-            default_raw = raw
         }
         if register {
             p.add_attr_decl(ei, attr_name, non_cdata, has_default, default_raw)
