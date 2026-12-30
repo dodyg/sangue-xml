@@ -1,6 +1,6 @@
 # sangue-xml — XML 1.0 parser plan
 
-Status: implemented on branch `feat/xml-parser` (2026-12-28); see [design.md](design.md) for conformance and benchmark results. This document records the research, the design decision, and the implementation plan for a spec-compliant XML parser written in [Blood](https://github.com/anomalyco/blood) (`blood 0.0.25`).
+Status: implemented on branch `feat/xml-parser` (2026-12-28); see [design.md](design.md) for conformance and benchmark results. This document records the research, the design decision, and the implementation plan for a spec-compliant XML parser written in [Blood](https://github.com/anomalyco/blood) (`blood 0.0.28`).
 
 ## 1. Goal and scope
 
