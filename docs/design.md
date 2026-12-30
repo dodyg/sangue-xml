@@ -140,8 +140,8 @@ metadata: XML 1.1 tests (`VERSION="1.1"`, `RECOMMENDATION="NS1.1"` or
 whose `ENTITIES` attribute is not `none` may be accepted even when `not-wf`
 because this parser reads no external entities (xmlconf `testcases.dtd`).
 
-Run on 2026-12-28 with `scripts/run-w3c-suite.ps1` against
-`xmlts20130923` (Windows arm64, Blood 0.0.25, optimized CLI build). After
+Run on 2026-12-30 with `scripts/run-w3c-suite.ps1` against
+`xmlts20130923` (Windows arm64, Blood 0.0.28, optimized CLI build). After
 deduplicating catalogs the runner collected **2,238 tests**: 1,252 `not-wf`,
 766 `valid`, 188 `invalid`, and 32 `error`.
 
@@ -173,24 +173,24 @@ Notes and gaps:
 
 ## Benchmarks
 
-Measured on 2026-12-28 (Windows arm64, Blood 0.0.25, optimized `blood build`).
+Measured on 2026-12-30 (Windows arm64, Blood 0.0.28, optimized `blood build`).
 
 CLI `sangue-xml bench <file> <iterations>` on a generated 8,162,764-byte
 catalog (50,000 items, 750,002 nodes, 350,001 elements, 150,001 attributes):
 
 | Workload | Run | parse | write |
 |---|---|---:|---:|
-| `catalog-large.xml` (3 iterations) | run 1 | 1,483 ms total (~494 ms/iter, ~16.5 MB/s) | 243 ms total (~81 ms/iter) |
-| `catalog-large.xml` (3 iterations) | run 2 | 1,463 ms total (~488 ms/iter, ~16.7 MB/s) | 258 ms total (~86 ms/iter) |
-| `catalog-small.xml` (1,000 iterations, 116 bytes) | - | 5.3 ms total (~5.3 microseconds/parse) | 0.46 ms total (~0.46 microseconds/write) |
+| `catalog-large.xml` (3 iterations) | run 1 | 1,414 ms total (~471 ms/iter, ~17.3 MB/s) | 158 ms total (~53 ms/iter) |
+| `catalog-large.xml` (3 iterations) | run 2 | 1,314 ms total (~438 ms/iter, ~18.6 MB/s) | 141 ms total (~47 ms/iter) |
+| `catalog-small.xml` (1,000 iterations, 116 bytes) | - | 4.1 ms total (~4.1 microseconds/parse) | 0.48 ms total (~0.48 microseconds/write) |
 
 `blood bench -k bench_` microbenchmarks (sample document with namespaces,
 attributes, entities, CDATA, comment, PI):
 
 | Benchmark | median ns/iter (observed range over runs) | p95 ns/iter | peak RSS |
 |---|---:|---:|---:|
-| `bench_parse_medium` | 12,000 - 18,900 | 45,200 - 72,800 | 11.4 MiB |
-| `bench_roundtrip_medium` | 14,200 - 22,600 | 57,500 - 76,600 | 11.4 MiB |
+| `bench_parse_medium` | 14,100 - 16,100 | 53,400 - 58,100 | 11.4 MiB |
+| `bench_roundtrip_medium` | 16,600 - 20,500 | 58,900 - 62,600 | 11.4 MiB |
 
 Observations for a future optimization pass (not done in this version):
 
