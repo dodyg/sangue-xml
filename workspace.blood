@@ -2,5 +2,5 @@
 /// Agent skill: .agents/skills/sangue-xml/SKILL.md
 Workspace {
     members: [".", "cli", "examples"]
-    toolchain: "0.0.28"
+    toolchain: "0.0.29"
 }

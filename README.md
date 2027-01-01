@@ -172,7 +172,7 @@ All limit violations fail with an ordinary `Error` (`LimitExceeded`, `EntityBudg
 | `sangue_xml.cli` | `cli/` | `sangue.xml.cli.main` | `.Fs`, `.Env`, `.Stdio` | `check`, `format`, `bench` |
 | `sangue_xml.examples` | `examples/` | `sangue.xml.examples.main` | `.Stdio` | runnable usage example |
 
-The root package depends on nothing and grants no capabilities. `workspace.blood` groups the root, `cli`, and `examples`, and pins the compiler with `toolchain: "0.0.28"` (Blood 0.0.28 or newer).
+The root package depends on nothing and grants no capabilities. `workspace.blood` groups the root, `cli`, and `examples` and pins the compiler to [Blood 0.0.29](https://github.com/anomalyco/blood/releases/tag/v0.0.29).
 
 ## CLI
 
