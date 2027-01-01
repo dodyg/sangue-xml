@@ -130,7 +130,7 @@ Build from the library repository: `blood build sangue.xml.cli.main -o .\sangue-
 
 ## Working in the sangue-xml repository
 
-From the repo root (Blood 0.0.28+):
+From the repo root with Blood 0.0.29:
 
 ```powershell
 blood check

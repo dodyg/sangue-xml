@@ -173,10 +173,10 @@ Notes and gaps:
 
 ## Benchmarks
 
-Measured on 2026-12-30 (Windows arm64, Blood 0.0.28, optimized `blood build`).
-
-CLI `sangue-xml bench <file> <iterations>` on a generated 8,162,764-byte
-catalog (50,000 items, 750,002 nodes, 350,001 elements, 150,001 attributes):
+The CLI results below were measured on 2026-12-30 with Blood 0.0.28 on Windows
+arm64 using an optimized build and `sangue-xml bench <file> <iterations>`.
+The large catalog contained 8,162,764 bytes, 50,000 items, 750,002 nodes,
+350,001 elements, and 150,001 attributes.
 
 | Workload | Run | parse | write |
 |---|---|---:|---:|
@@ -184,13 +184,14 @@ catalog (50,000 items, 750,002 nodes, 350,001 elements, 150,001 attributes):
 | `catalog-large.xml` (3 iterations) | run 2 | 1,314 ms total (~438 ms/iter, ~18.6 MB/s) | 141 ms total (~47 ms/iter) |
 | `catalog-small.xml` (1,000 iterations, 116 bytes) | - | 4.1 ms total (~4.1 microseconds/parse) | 0.48 ms total (~0.48 microseconds/write) |
 
-`blood bench -k bench_` microbenchmarks (sample document with namespaces,
-attributes, entities, CDATA, comment, PI):
+Microbenchmarks from 2027-01-01 (Windows arm64, Blood 0.0.29, `-O3`).
+`blood bench -k bench_` uses a sample document with namespaces, attributes,
+entities, CDATA, a comment, and a processing instruction.
 
-| Benchmark | median ns/iter (observed range over runs) | p95 ns/iter | peak RSS |
+| Benchmark | median ns/iter | p95 ns/iter | peak RSS |
 |---|---:|---:|---:|
-| `bench_parse_medium` | 14,100 - 16,100 | 53,400 - 58,100 | 11.4 MiB |
-| `bench_roundtrip_medium` | 16,600 - 20,500 | 58,900 - 62,600 | 11.4 MiB |
+| `bench_parse_medium` | 12,100 | 45,700 | 11.4 MiB |
+| `bench_roundtrip_medium` | 13,900 | 55,500 | 11.4 MiB |
 
 Observations for a future optimization pass (not done in this version):
 
